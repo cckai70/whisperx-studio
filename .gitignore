@@ -1,0 +1,76 @@
+# ==============================================================================
+# Auto-installed Runtime Environment (PyTorch / WhisperX / Python venv)
+# ==============================================================================
+.venv/
+venv/
+env/
+ENV/
+
+# ==============================================================================
+# Auto-downloaded Models (WhisperX & wav2vec2 Alignment Models)
+# Keep directory structure via .gitkeep, ignore all weights & cache files
+# ==============================================================================
+models/*
+!models/.gitkeep
+!models/tiny/
+!models/base/
+!models/small/
+!models/medium/
+!models/large-v2/
+!models/large-v3/
+!models/large-v3-turbo/
+!models/align/
+
+models/tiny/*
+!models/tiny/.gitkeep
+models/base/*
+!models/base/.gitkeep
+models/small/*
+!models/small/.gitkeep
+models/medium/*
+!models/medium/.gitkeep
+models/large-v2/*
+!models/large-v2/.gitkeep
+models/large-v3/*
+!models/large-v3/.gitkeep
+models/large-v3-turbo/*
+!models/large-v3-turbo/.gitkeep
+models/align/*
+!models/align/.gitkeep
+
+# Safety net for model weight binaries anywhere in the repo
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+*.msgpack
+*.h5
+*.part
+
+# ==============================================================================
+# User Uploads, Alignment Outputs, History & Runtime Logs
+# ==============================================================================
+uploads/*
+!uploads/.gitkeep
+outputs/*
+!outputs/.gitkeep
+.server.pid
+server.log
+*.log
+
+# ==============================================================================
+# Python & OS / IDE Artifacts
+# ==============================================================================
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

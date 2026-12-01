@@ -1,0 +1,423 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WhisperX Studio · 音文对齐工作台</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%236366f1' stroke-width='2.2' stroke-linecap='round'%3E%3Cpath d='M2 10v4M6 6v12M10 3v18M14 8v8M18 5v14M22 10v4'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M2 10v3" /><path d="M6 6v11" /><path d="M10 3v18" /><path d="M14 8v7" /><path d="M18 5v13" /><path d="M22 10v3" />
+          </svg>
+        </div>
+        <div>
+          <h1 class="brand-title">WhisperX Studio</h1>
+          <p class="brand-sub">词级音文强制对齐与字幕校验工作台</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="envStatusBtn" class="env-pill env-checking" type="button" title="查看或一键安装 WhisperX 运行环境">
+          <span class="status-dot"></span>
+          <span id="envStatusText">正在检测运行环境...</span>
+        </button>
+
+        <button id="themeToggleBtn" class="btn btn-icon" type="button" title="切换深色 / 浅色模式" aria-label="切换深色 / 浅色模式">
+          <svg id="themeIconSun" class="hidden" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="5"/>
+            <line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/>
+            <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/>
+            <line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/>
+            <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>
+          </svg>
+          <svg id="themeIconMoon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+          </svg>
+          <span id="themeLabel" class="theme-label">深色</span>
+        </button>
+
+        <button id="openHistoryBtn" class="btn btn-icon" type="button" title="查看历史工作记录与缓存管理" aria-label="记录">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="9"/>
+            <polyline points="12 7 12 12 15.5 14"/>
+          </svg>
+          <span class="theme-label">记录</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Environment Warning Banner (shown when WhisperX is not yet installed) -->
+    <div id="envBanner" class="env-banner hidden">
+      <div class="env-banner-content">
+        <span class="env-banner-badge">首次使用</span>
+        <span>尚未检测到 WhisperX 运行环境，点击右侧按钮即可在独立虚拟环境 (.venv) 中一键自动安装。</span>
+      </div>
+      <button id="bannerInstallBtn" class="btn btn-primary btn-sm" type="button">一键安装 WhisperX 环境</button>
+    </div>
+
+    <!-- Main 2-Column Workspace -->
+    <main class="workspace">
+      <!-- Left Column: Inputs & Model Controls -->
+      <section class="panel left-panel">
+        <!-- 1. Media Upload / Drag & Drop -->
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title-group">
+              <span class="step-badge">1</span>
+              <h2>音视频文件 (MP3 / MP4)</h2>
+            </div>
+            <span class="hint-tag">支持拖拽或点击上传</span>
+          </div>
+
+          <div id="mediaDropZone" class="drop-zone" tabindex="0" role="button" aria-label="拖拽或点击上传 MP3/MP4 音视频文件">
+            <input id="mediaFileInput" type="file" accept=".mp3,.mp4,.wav,.m4a,.flac,.ogg,.webm,.mkv,.mov,audio/*,video/*" hidden />
+            <div id="mediaEmptyState" class="drop-empty">
+              <div class="drop-icon">
+                <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8">
+                  <path d="M9 18V5l12-2v13"/>
+                  <circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>
+                </svg>
+              </div>
+              <p class="drop-main-text">将 <strong>MP3 / MP4</strong> 拖拽到此处，或 <span class="link-text">点击选择文件</span></p>
+              <p class="drop-sub-text">同时兼容 WAV、M4A、FLAC、OGG、WEBM 等常见音视频格式</p>
+            </div>
+
+            <div id="mediaLoadedState" class="media-file-card hidden">
+              <div class="media-file-info">
+                <span id="mediaTypeBadge" class="type-pill">AUDIO</span>
+                <div class="media-file-meta">
+                  <div id="mediaFileName" class="media-file-name">example.mp3</div>
+                  <div id="mediaFileSize" class="media-file-size">0 MB</div>
+                </div>
+              </div>
+              <div class="media-file-actions">
+                <button id="replaceMediaBtn" class="btn btn-ghost btn-xs" type="button">更换</button>
+                <button id="clearMediaBtn" class="btn btn-ghost btn-xs danger-text" type="button">移除</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 2. Text Input: Drag / Upload / Paste -->
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title-group">
+              <span class="step-badge">2</span>
+              <h2>参考文本（拖拽 / 上传 / 粘贴）</h2>
+            </div>
+            <div class="card-header-actions">
+              <input id="textFileInput" type="file" accept=".txt,.srt,.vtt,.lrc,.md,text/plain" hidden />
+              <button id="uploadTextBtn" class="btn btn-ghost btn-xs" type="button">上传文本</button>
+              <button id="pasteTextBtn" class="btn btn-ghost btn-xs" type="button">粘贴剪贴板</button>
+              <button id="clearTextBtn" class="btn btn-ghost btn-xs" type="button">清空</button>
+            </div>
+          </div>
+
+          <div id="textDropWrap" class="text-drop-wrap">
+            <textarea
+              id="referenceText"
+              class="text-input"
+              rows="6"
+              placeholder="直接粘贴或输入需要对齐的文案、歌词、台词，或将 .txt / .srt / .vtt / .lrc 文件拖拽到此区域...&#10;&#10;提示：若留空，将自动使用 WhisperX 识别语音并生成词级对齐字幕。"
+            ></textarea>
+            <div class="text-drop-overlay">释放以导入文本文件内容</div>
+          </div>
+          <div class="text-footer">
+            <span id="textStats">0 字 · 0 行</span>
+            <span class="muted">支持自动清洗 SRT / VTT / LRC 时间戳</span>
+          </div>
+        </div>
+
+        <!-- 3. WhisperX Model Tier Selection (Separate Directories) -->
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title-group">
+              <span class="step-badge">3</span>
+              <h2>WhisperX 模型与对齐参数</h2>
+            </div>
+            <button id="refreshModelsBtn" class="btn btn-ghost btn-xs" type="button" title="刷新本地模型目录状态">刷新目录</button>
+          </div>
+
+          <div id="modelGrid" class="model-grid" role="radiogroup" aria-label="选择 WhisperX 模型等级">
+            <!-- Populated dynamically from /api/models -->
+          </div>
+
+          <div id="selectedModelMeta" class="model-dir-bar">
+            <div class="model-dir-info">
+              <span class="muted">独立存储目录：</span>
+              <code id="selectedModelDir">models/base</code>
+            </div>
+            <button id="downloadModelBtn" class="btn btn-outline btn-xs" type="button">提前下载此模型</button>
+          </div>
+
+          <div class="options-grid">
+            <label class="field">
+              <span>音频语言</span>
+              <select id="languageSelect" class="select-input">
+                <option value="auto">自动检测 (Auto)</option>
+              </select>
+            </label>
+
+            <label class="field">
+              <span>对齐策略</span>
+              <select id="modeSelect" class="select-input">
+                <option value="asr_align">ASR 锚点 + 音素对齐 (推荐)</option>
+                <option value="direct">直接按比例强制对齐 (极速)</option>
+              </select>
+            </label>
+
+            <label class="field">
+              <span>计算设备</span>
+              <select id="deviceSelect" class="select-input">
+                <option value="auto">自动选择 (GPU/CPU)</option>
+                <option value="cpu">CPU (int8)</option>
+                <option value="cuda">NVIDIA CUDA (float16)</option>
+              </select>
+            </label>
+
+            <label class="field">
+              <span>国内下载镜像源</span>
+              <select id="downloadSourceSelect" class="select-input">
+                <option value="modelscope" selected>魔搭社区 ModelScope（国内直连，推荐）</option>
+                <option value="hf_mirror">HF-Mirror（hf-mirror.com）</option>
+                <option value="huggingface">HuggingFace 官方源（需代理）</option>
+              </select>
+            </label>
+          </div>
+
+          <!-- Action & Progress -->
+          <div class="action-bar">
+            <button id="startAlignBtn" class="btn btn-primary btn-lg" type="button">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+                <polygon points="5 3 19 12 5 21 5 3"/>
+              </svg>
+              <span>开始音文对齐</span>
+            </button>
+            <button id="cancelJobBtn" class="btn btn-danger btn-lg hidden" type="button">取消任务</button>
+          </div>
+
+          <div id="progressBox" class="progress-box hidden">
+            <div class="progress-head">
+              <span id="progressMessage">准备中...</span>
+              <span id="progressPercent">0%</span>
+            </div>
+            <div class="progress-track">
+              <div id="progressFill" class="progress-fill" style="width: 0%"></div>
+            </div>
+            <details class="log-details">
+              <summary>查看运行日志</summary>
+              <pre id="alignLogOutput" class="log-console"></pre>
+            </details>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Column: Media Player Verification & Subtitles -->
+      <section class="panel right-panel">
+        <!-- Player Stage -->
+        <div class="card player-card">
+          <div class="card-header">
+            <div class="card-title-group">
+              <h2>播放验证与实时字幕</h2>
+            </div>
+            <div class="player-header-controls">
+              <label class="mini-toggle" title="播放时高亮当前朗读到的具体词语">
+                <input id="karaokeToggle" type="checkbox" checked />
+                <span>词级高亮</span>
+              </label>
+              <label class="mini-toggle" title="循环播放当前选中的字幕句，方便精细校对">
+                <input id="loopLineToggle" type="checkbox" />
+                <span>单句循环</span>
+              </label>
+            </div>
+          </div>
+
+          <div id="playerStage" class="player-stage">
+            <!-- Empty placeholder -->
+            <div id="playerEmpty" class="player-empty">
+              <svg viewBox="0 0 24 24" width="40" height="40" fill="none" stroke="currentColor" stroke-width="1.5">
+                <circle cx="12" cy="12" r="10"/>
+                <polygon points="10 8 16 12 10 16 10 8"/>
+              </svg>
+              <p>上传 MP3 或 MP4 后，可在此处实时播放并验证字幕对齐效果</p>
+            </div>
+
+            <!-- Video Player (for MP4/video) -->
+            <div id="videoContainer" class="video-container hidden">
+              <video id="videoPlayer" playsinline></video>
+              <div id="videoSubtitleOverlay" class="video-subtitle-overlay hidden"></div>
+            </div>
+
+            <!-- Audio Player Stage (for MP3/audio) -->
+            <div id="audioContainer" class="audio-stage hidden">
+              <div class="audio-visualizer" id="audioVisualizer" aria-hidden="true">
+                <span></span><span></span><span></span><span></span><span></span>
+                <span></span><span></span><span></span><span></span><span></span>
+                <span></span><span></span><span></span><span></span><span></span>
+              </div>
+              <div id="audioSubtitleStage" class="audio-subtitle-stage">
+                <span class="subtitle-placeholder">对齐完成后，播放音频将在此同步显示词级高亮字幕</span>
+              </div>
+              <audio id="audioPlayer"></audio>
+            </div>
+          </div>
+
+          <!-- Custom Unified Playback Transport -->
+          <div id="transportBar" class="transport-bar disabled">
+            <div class="transport-top">
+              <span id="currentTimeLabel" class="time-mono">00:00.0</span>
+              <input id="seekSlider" class="seek-slider" type="range" min="0" max="100" step="0.01" value="0" aria-label="播放进度" />
+              <span id="durationLabel" class="time-mono">00:00.0</span>
+            </div>
+            <div class="transport-bottom">
+              <div class="transport-left">
+                <button id="skipBackBtn" class="btn btn-ghost btn-xs" type="button" title="后退 3 秒">-3s</button>
+                <button id="playPauseBtn" class="btn btn-primary btn-sm" type="button">播放</button>
+                <button id="skipFwdBtn" class="btn btn-ghost btn-xs" type="button" title="前进 3 秒">+3s</button>
+              </div>
+              <div class="transport-right">
+                <label class="speed-control">
+                  <span>倍速</span>
+                  <select id="speedSelect" class="select-input select-xs">
+                    <option value="0.5">0.5x</option>
+                    <option value="0.75">0.75x</option>
+                    <option value="1" selected>1.0x</option>
+                    <option value="1.25">1.25x</option>
+                    <option value="1.5">1.5x</option>
+                    <option value="2">2.0x</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Subtitle List & Export -->
+        <div class="card subtitle-card">
+          <div class="card-header">
+            <div class="card-title-group">
+              <h2>对齐字幕时间轴</h2>
+              <span id="subtitleCountBadge" class="count-badge">0 条</span>
+            </div>
+            <div class="export-group">
+              <button id="exportSrtBtn" class="btn btn-outline btn-xs" type="button" disabled>SRT</button>
+              <button id="exportVttBtn" class="btn btn-outline btn-xs" type="button" disabled>VTT</button>
+              <button id="exportLrcBtn" class="btn btn-outline btn-xs" type="button" disabled>LRC</button>
+              <button id="exportJsonBtn" class="btn btn-outline btn-xs" type="button" disabled>JSON</button>
+            </div>
+          </div>
+
+          <div class="subtitle-toolbar">
+            <input id="subtitleSearch" class="search-input" type="search" placeholder="搜索字幕内容...（点击任意字幕句或词语即可跳转播放验证）" />
+          </div>
+
+          <div id="subtitleList" class="subtitle-list">
+            <div class="subtitle-empty">
+              <p>暂无对齐字幕</p>
+              <span class="muted">在左侧上传音视频并点击「开始音文对齐」，对齐结果将显示在这里。</span>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- One-Click Environment Installer Modal -->
+  <div id="installModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="installModalTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="installModalTitle">WhisperX 运行环境管理与一键安装</h3>
+        <button id="closeInstallModalBtn" class="btn btn-ghost btn-xs" type="button" aria-label="关闭">✕</button>
+      </div>
+
+      <div class="modal-body">
+        <div id="envDetailGrid" class="env-detail-grid">
+          <!-- Populated dynamically -->
+        </div>
+
+        <div class="install-form">
+          <label class="field">
+            <span>PyTorch 计算后端</span>
+            <select id="installDeviceMode" class="select-input">
+              <option value="auto">自动检测硬件 (推荐)</option>
+              <option value="cpu">仅 CPU 版本 (无独立显卡)</option>
+              <option value="cuda121">NVIDIA CUDA 12.1</option>
+              <option value="cuda124">NVIDIA CUDA 12.4</option>
+              <option value="cuda118">NVIDIA CUDA 11.8</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <span>PyPI 下载镜像源</span>
+            <select id="installPipMirror" class="select-input">
+              <option value="https://pypi.tuna.tsinghua.edu.cn/simple">清华大学镜像源 (国内推荐)</option>
+              <option value="https://mirrors.aliyun.com/pypi/simple/">阿里云镜像源</option>
+              <option value="">PyPI 官方源</option>
+            </select>
+          </label>
+
+          <label class="field" style="grid-column: 1 / -1;">
+            <span>一并安装音素对齐模型（存放于 models/align/）</span>
+            <select id="installAlignLang" class="select-input">
+              <option value="zh" selected>中文音素对齐模型 (zh · wav2vec2 · 约 1.2 GB，推荐)</option>
+              <option value="ja">日语音素对齐模型 (ja · wav2vec2)</option>
+              <option value="fr">法语音素对齐模型 (fr · wav2vec2)</option>
+              <option value="de">德语音素对齐模型 (de · wav2vec2)</option>
+              <option value="es">西班牙语音素对齐模型 (es · wav2vec2)</option>
+              <option value="none">暂不下载对齐模型（仅安装运行环境）</option>
+            </select>
+          </label>
+        </div>
+
+        <div id="installProgressWrap" class="progress-box hidden">
+          <div class="progress-head">
+            <span id="installProgressMsg">准备安装...</span>
+            <span id="installProgressPct">0%</span>
+          </div>
+          <div class="progress-track">
+            <div id="installProgressFill" class="progress-fill" style="width: 0%"></div>
+          </div>
+          <pre id="installLogConsole" class="log-console log-tall"></pre>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button id="runInstallBtn" class="btn btn-primary" type="button">一键安装环境与对齐模型</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Work History & Cache Modal -->
+  <div id="historyModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="historyModalTitle">
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h3 id="historyModalTitle">工作记录与缓存管理</h3>
+        <button id="closeHistoryModalBtn" class="btn btn-ghost btn-xs" type="button" aria-label="关闭">✕</button>
+      </div>
+
+      <div class="modal-body">
+        <div id="historyList" class="history-list">
+          <div class="subtitle-empty"><p>正在加载记录...</p></div>
+        </div>
+      </div>
+
+      <div class="modal-footer modal-footer-between">
+        <span id="cacheSizeLabel" class="muted">缓存占用：0 B（不含已下载模型）</span>
+        <button id="clearCacheBtn" class="btn btn-danger btn-sm" type="button">清空全部缓存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
