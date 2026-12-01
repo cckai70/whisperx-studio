@@ -53,11 +53,11 @@
       </div>
     </header>
 
-    <!-- Environment Warning Banner (shown when WhisperX is not yet installed) -->
+    <!-- Environment Warning Banner (shown when WhisperX is not yet installed or Python version is incompatible) -->
     <div id="envBanner" class="env-banner hidden">
       <div class="env-banner-content">
-        <span class="env-banner-badge">首次使用</span>
-        <span>尚未检测到 WhisperX 运行环境，点击右侧按钮即可在独立虚拟环境 (.venv) 中一键自动安装。</span>
+        <span id="envBannerBadge" class="env-banner-badge">首次使用</span>
+        <span id="envBannerText">尚未检测到 WhisperX 运行环境，点击右侧按钮即可在独立虚拟环境 (.venv) 中一键自动安装。</span>
       </div>
       <button id="bannerInstallBtn" class="btn btn-primary btn-sm" type="button">一键安装 WhisperX 环境</button>
     </div>
@@ -338,6 +338,11 @@
       </div>
 
       <div class="modal-body">
+        <div id="pythonCompatAlert" class="env-alert env-alert-danger hidden" role="alert">
+          <div class="env-alert-title">检测到不兼容的 Python 版本</div>
+          <div id="pythonCompatAlertText" class="env-alert-desc"></div>
+        </div>
+
         <div id="envDetailGrid" class="env-detail-grid">
           <!-- Populated dynamically -->
         </div>

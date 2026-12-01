@@ -87,6 +87,54 @@ LOG_FILE = BASE_DIR / "server.log"
 HISTORY_FILE = OUTPUTS_DIR / "history.json"
 HISTORY_LOCK = threading.Lock()
 SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+MIN_PYTHON_VERSION = (3, 10)
+MAX_PYTHON_VERSION = (3, 12)
+SUPPORTED_PYTHON_LABEL = "Python 3.10 – 3.12"
+
+
+def evaluate_python_version(version_info: tuple[int, ...] | list[int] | None) -> dict[str, Any]:
+    """Check whether a Python version tuple is within the WhisperX supported range (3.10 – 3.12)."""
+    if not version_info or len(version_info) < 2:
+        return {
+            "version": "未知",
+            "compatible": False,
+            "status": "unknown",
+            "recommended": SUPPORTED_PYTHON_LABEL,
+            "warning": f"未能识别当前 Python 版本，WhisperX 需要 {SUPPORTED_PYTHON_LABEL}（推荐 3.11 或 3.12）。",
+        }
+    major, minor = int(version_info[0]), int(version_info[1])
+    micro = int(version_info[2]) if len(version_info) >= 3 else 0
+    ver_str = f"{major}.{minor}.{micro}"
+    pair = (major, minor)
+    if pair < MIN_PYTHON_VERSION:
+        return {
+            "version": ver_str,
+            "compatible": False,
+            "status": "too_old",
+            "recommended": SUPPORTED_PYTHON_LABEL,
+            "warning": (
+                f"当前 Python 版本为 {ver_str}，版本过低不兼容 WhisperX（要求 {SUPPORTED_PYTHON_LABEL}）。"
+                "请安装 Python 3.11 或 3.12 并添加到系统 PATH 后重新启动。"
+            ),
+        }
+    if pair > MAX_PYTHON_VERSION:
+        return {
+            "version": ver_str,
+            "compatible": False,
+            "status": "too_new",
+            "recommended": SUPPORTED_PYTHON_LABEL,
+            "warning": (
+                f"当前 Python 版本为 {ver_str}，版本过高可能导致 PyTorch / WhisperX 依赖不兼容"
+                f"（推荐 {SUPPORTED_PYTHON_LABEL}）。建议安装 Python 3.11 或 3.12 后重新创建环境。"
+            ),
+        }
+    return {
+        "version": ver_str,
+        "compatible": True,
+        "status": "ok",
+        "recommended": SUPPORTED_PYTHON_LABEL,
+        "warning": "",
+    }
 
 
 def get_venv_python() -> Path:
@@ -119,7 +167,13 @@ def probe_python_whisperx(python_exe: Path) -> dict[str, Any]:
         return {"ready": False}
     probe_code = (
         "import json, sys\n"
-        "out = {'ready': False, 'torch': None, 'whisperx': None, 'cuda': False, 'python': sys.executable}\n"
+        "v = list(sys.version_info[:3])\n"
+        "out = {\n"
+        "    'ready': False, 'torch': None, 'whisperx': None, 'cuda': False,\n"
+        "    'python': sys.executable,\n"
+        "    'python_version': '.'.join(str(x) for x in v),\n"
+        "    'python_version_info': v,\n"
+        "}\n"
         "try:\n"
         "    import torch\n"
         "    out['torch'] = getattr(torch, '__version__', 'unknown')\n"
@@ -173,10 +227,24 @@ def get_env_status() -> dict[str, Any]:
         if not installing:
             ACTIVE_INSTALL_JOB_ID = None
 
+    host_py_compat = evaluate_python_version(tuple(sys.version_info[:3]))
+    active_py_ver_info = info.get("python_version_info")
+    if active_py_ver_info:
+        py_compat = evaluate_python_version(active_py_ver_info)
+    else:
+        py_compat = host_py_compat
+
     return {
         "ready": bool(info.get("ready")),
         "source": source,
-        "python_path": info.get("python") or str(venv_py),
+        "python_path": info.get("python") or str(venv_py if venv_py.exists() else sys.executable),
+        "python_version": py_compat["version"],
+        "python_compatible": py_compat["compatible"],
+        "python_compat_status": py_compat["status"],
+        "python_recommended": py_compat["recommended"],
+        "python_warning": py_compat["warning"],
+        "host_python_version": host_py_compat["version"],
+        "host_python_compatible": host_py_compat["compatible"],
         "venv_exists": venv_py.exists(),
         "torch_version": info.get("torch"),
         "whisperx_version": info.get("whisperx"),
@@ -206,6 +274,16 @@ def run_install_worker(job: JobState, device_mode: str, pip_mirror: str, align_l
     global ACTIVE_INSTALL_JOB_ID
     try:
         venv_py = get_venv_python()
+        target_py_compat = (
+            evaluate_python_version(probe_python_whisperx(venv_py).get("python_version_info"))
+            if venv_py.exists()
+            else evaluate_python_version(tuple(sys.version_info[:3]))
+        )
+        if target_py_compat["compatible"]:
+            job.push("log", {"message": f"检测到 Python {target_py_compat['version']}（兼容 {SUPPORTED_PYTHON_LABEL}）。"})
+        else:
+            job.push("log", {"message": f"[警告] {target_py_compat['warning']}"})
+
         if device_mode == "auto":
             has_gpu, gpu_name = detect_nvidia_gpu()
             if has_gpu:
@@ -1101,8 +1179,12 @@ def main() -> None:
 
     PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
     url = f"http://{args.host}:{args.port}"
+    host_py_compat = evaluate_python_version(tuple(sys.version_info[:3]))
     print("=" * 60)
     print(f"  WhisperX 音文对齐工作台已启动: {url} (PID: {os.getpid()})")
+    print(f"  Python 版本: {host_py_compat['version']} ({'兼容' if host_py_compat['compatible'] else '不兼容，推荐 ' + SUPPORTED_PYTHON_LABEL})")
+    if not host_py_compat["compatible"]:
+        print(f"  [警告] {host_py_compat['warning']}")
     print(f"  模型独立目录根路径: {BASE_DIR / 'models'}")
     print("  运行 stop.bat 可静默停止服务")
     print("=" * 60, flush=True)

@@ -192,6 +192,16 @@ html, body {
   box-shadow: 0 0 8px var(--warning);
 }
 
+.env-pill.env-danger {
+  border-color: rgba(239, 68, 68, 0.45);
+  background: var(--danger-soft);
+}
+
+.env-pill.env-danger .status-dot {
+  background: var(--danger);
+  box-shadow: 0 0 8px var(--danger);
+}
+
 .env-banner {
   display: flex;
   align-items: center;
@@ -202,6 +212,16 @@ html, body {
   background: var(--warning-soft);
   border: 1px solid rgba(245, 158, 11, 0.35);
   flex-wrap: wrap;
+}
+
+.env-banner.env-banner-danger {
+  background: var(--danger-soft);
+  border-color: rgba(239, 68, 68, 0.45);
+}
+
+.env-banner.env-banner-danger .env-banner-badge {
+  background: var(--danger);
+  color: #ffffff;
 }
 
 .env-banner-content {
@@ -1255,6 +1275,30 @@ html, body {
 
 .env-ok { color: var(--success); }
 .env-warn { color: var(--warning); }
+.env-danger-val { color: var(--danger); }
+
+.env-alert {
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.env-alert-danger {
+  background: var(--danger-soft);
+  border-color: rgba(239, 68, 68, 0.45);
+}
+
+.env-alert-title {
+  font-weight: 700;
+  color: var(--danger);
+  margin-bottom: 4px;
+}
+
+.env-alert-desc {
+  color: var(--text-primary);
+}
 
 .install-form {
   display: grid;

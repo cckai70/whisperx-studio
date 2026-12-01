@@ -120,9 +120,31 @@ function renderEnvStatus(env) {
   const pill = $("envStatusBtn");
   const text = $("envStatusText");
   const banner = $("envBanner");
+  const bannerBadge = $("envBannerBadge");
+  const bannerText = $("envBannerText");
+  const bannerBtn = $("bannerInstallBtn");
+  const pyCompat = env.python_compatible !== false;
+  const pyVer = env.python_version || "未知";
+  const pyRec = env.python_recommended || "Python 3.10 – 3.12";
 
-  pill.classList.remove("env-checking", "env-ready", "env-missing");
-  if (env.ready) {
+  pill.classList.remove("env-checking", "env-ready", "env-missing", "env-danger");
+  banner.classList.remove("env-banner-danger");
+
+  if (!pyCompat) {
+    if (env.ready) {
+      pill.classList.add("env-missing");
+      const hw = env.cuda_available ? "CUDA GPU" : "CPU";
+      text.textContent = `WhisperX 就绪 (${hw} · Python ${pyVer} 不兼容)`;
+    } else {
+      pill.classList.add("env-danger");
+      text.textContent = `Python ${pyVer} 不兼容`;
+    }
+    banner.classList.remove("hidden");
+    banner.classList.add("env-banner-danger");
+    bannerBadge.textContent = "Python 版本不兼容";
+    bannerText.textContent = env.python_warning || `当前 Python ${pyVer} 不在推荐兼容范围 (${pyRec}) 内，建议安装 Python 3.11 或 3.12 后重启。`;
+    bannerBtn.textContent = "查看环境详情";
+  } else if (env.ready) {
     pill.classList.add("env-ready");
     const hw = env.cuda_available ? "CUDA GPU" : "CPU";
     text.textContent = `WhisperX 就绪 (${hw})`;
@@ -131,6 +153,22 @@ function renderEnvStatus(env) {
     pill.classList.add("env-missing");
     text.textContent = "未安装 WhisperX 环境";
     banner.classList.remove("hidden");
+    bannerBadge.textContent = "首次使用";
+    bannerText.textContent = "尚未检测到 WhisperX 运行环境，点击右侧按钮即可在独立虚拟环境 (.venv) 中一键自动安装。";
+    bannerBtn.textContent = "一键安装 WhisperX 环境";
+  }
+
+  // Modal Python compatibility alert box
+  const pyAlert = $("pythonCompatAlert");
+  const pyAlertText = $("pythonCompatAlertText");
+  if (!pyCompat) {
+    pyAlert.classList.remove("hidden");
+    const fixHint = env.venv_exists
+      ? "若已安装 Python 3.11 / 3.12，请先删除项目目录下的 .venv 文件夹，再使用兼容版本的 Python 重新启动并安装。"
+      : "请前往 python.org 安装 Python 3.11 或 3.12（勾选 Add python.exe to PATH），然后重启本程序。";
+    pyAlertText.textContent = `${env.python_warning || `当前 Python ${pyVer} 不兼容（需 ${pyRec}）。`} ${fixHint}`;
+  } else {
+    pyAlert.classList.add("hidden");
   }
 
   // Modal diagnostic grid
@@ -139,7 +177,15 @@ function renderEnvStatus(env) {
     ? "已安装 (" + alignInfo.languages.map((x) => `${x.lang} · ${formatBytes(x.size_bytes)}`).join(", ") + ")"
     : "未安装（点击下方按钮一并下载）";
 
+  const pyStatusText = pyCompat
+    ? `Python ${pyVer} · 兼容 (${pyRec.replace(/^Python\s*/i, "")})`
+    : `Python ${pyVer} · 不兼容 (需 ${pyRec.replace(/^Python\s*/i, "")})`;
+
   $("envDetailGrid").innerHTML = `
+    <div class="env-kv">
+      <div class="env-kv-label">Python 运行版本</div>
+      <div class="env-kv-val ${pyCompat ? "env-ok" : "env-danger-val"}">${escapeHtml(pyStatusText)}</div>
+    </div>
     <div class="env-kv">
       <div class="env-kv-label">WhisperX 状态</div>
       <div class="env-kv-val ${env.ready ? "env-ok" : "env-warn"}">${env.ready ? "已安装 (" + escapeHtml(env.whisperx_version || "OK") + ")" : "未安装"}</div>
@@ -156,7 +202,7 @@ function renderEnvStatus(env) {
       <div class="env-kv-label">FFmpeg 解码器</div>
       <div class="env-kv-val ${env.ffmpeg_available ? "env-ok" : "env-warn"}">${env.ffmpeg_available ? "已就绪" : "未检测到 FFmpeg"}</div>
     </div>
-    <div class="env-kv" style="grid-column: 1 / -1;">
+    <div class="env-kv">
       <div class="env-kv-label">音素对齐模型 (models/align/)</div>
       <div class="env-kv-val ${alignInfo.installed ? "env-ok" : "env-warn"}">${escapeHtml(alignSummary)}</div>
     </div>
@@ -173,6 +219,13 @@ function closeInstallModal() {
 }
 
 async function startOneClickInstall() {
+  if (state.env && state.env.python_compatible === false) {
+    const ok = window.confirm(
+      `${state.env.python_warning || "当前 Python 版本不兼容（推荐 Python 3.10 – 3.12）。"}\n\n继续安装极有可能失败，确定仍要强制尝试安装吗？`
+    );
+    if (!ok) return;
+  }
+
   const btn = $("runInstallBtn");
   btn.disabled = true;
   $("installProgressWrap").classList.remove("hidden");
