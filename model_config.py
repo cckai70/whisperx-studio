@@ -5,10 +5,30 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parent
 MODELS_DIR = BASE_DIR / "models"
 ALIGN_MODEL_DIR = MODELS_DIR / "align"
+NLTK_DATA_DIR = MODELS_DIR / "nltk_data"
 UPLOADS_DIR = BASE_DIR / "uploads"
 OUTPUTS_DIR = BASE_DIR / "outputs"
 WEB_DIR = BASE_DIR / "web"
 VENV_DIR = BASE_DIR / ".venv"
+RUNTIME_PYTHON_DIR = BASE_DIR / ".runtime" / "python"
+
+ALLOWED_PIP_MIRRORS = {
+    "",
+    "https://pypi.tuna.tsinghua.edu.cn/simple",
+    "https://mirrors.aliyun.com/pypi/simple/",
+    "https://mirrors.aliyun.com/pypi/simple",
+    "https://pypi.mirrors.ustc.edu.cn/simple",
+    "https://pypi.org/simple",
+}
+
+TORCH_INDEX_MAP = {
+    "cpu": "https://download.pytorch.org/whl/cpu",
+    "cuda126": "https://download.pytorch.org/whl/cu126",
+    "cuda128": "https://download.pytorch.org/whl/cu128",
+    "cuda124": "https://download.pytorch.org/whl/cu124",
+    "cuda121": "https://download.pytorch.org/whl/cu121",
+    "cuda118": "https://download.pytorch.org/whl/cu118",
+}
 
 MODEL_TIERS = [
     {
@@ -114,7 +134,7 @@ SUPPORTED_LANGUAGES = [
 
 def ensure_directories() -> None:
     """Create workspace and per-model-tier directories."""
-    for d in (MODELS_DIR, ALIGN_MODEL_DIR, UPLOADS_DIR, OUTPUTS_DIR):
+    for d in (MODELS_DIR, ALIGN_MODEL_DIR, NLTK_DATA_DIR, UPLOADS_DIR, OUTPUTS_DIR):
         d.mkdir(parents=True, exist_ok=True)
     for m in MODEL_TIERS:
         (MODELS_DIR / m["id"]).mkdir(parents=True, exist_ok=True)
@@ -161,8 +181,12 @@ def inspect_model_dir(model_id: str) -> dict:
 def inspect_align_models() -> dict:
     """Inspect installed wav2vec2 phoneme alignment models under models/align/."""
     ALIGN_MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    installed_langs: list[dict] = []
-    for lang in MODELSCOPE_ALIGN_REPOS:
+    installed_map: dict[str, dict] = {}
+    weight_exts = {".bin", ".safetensors", ".pt", ".pth"}
+
+    # 1. Per-language directories (e.g. models/align/zh, ja, fr, de, es, ru, ko, en)
+    candidate_langs = [l["code"] for l in SUPPORTED_LANGUAGES if l["code"] != "auto"]
+    for lang in candidate_langs:
         lang_dir = ALIGN_MODEL_DIR / lang
         if not lang_dir.is_dir():
             continue
@@ -172,12 +196,43 @@ def inspect_align_models() -> dict:
             if p.is_file() and not p.name.endswith(".part"):
                 size = p.stat().st_size
                 total_bytes += size
-                if p.suffix in {".bin", ".safetensors", ".pt"} and size > 1_000_000:
+                if p.suffix in weight_exts and size > 1_000_000:
                     has_weights = True
         if has_weights:
-            installed_langs.append({"lang": lang, "dir": str(lang_dir), "size_bytes": total_bytes})
+            installed_map[lang] = {"lang": lang, "dir": str(lang_dir), "size_bytes": total_bytes}
 
-    zh_installed = any(item["lang"] == "zh" for item in installed_langs)
+    # 2. TorchAudio / HuggingFace cache files stored directly under models/align/
+    torchaudio_hints = {
+        "en": ("960h", "ls960"),
+        "fr": ("voxpopuli_asr_base_10k_fr",),
+        "de": ("voxpopuli_asr_base_10k_de",),
+        "es": ("voxpopuli_asr_base_10k_es",),
+    }
+    hf_cache_hints = {
+        "ko": ("korean",),
+        "zh": ("chinese",),
+        "ja": ("japanese",),
+        "ru": ("russian",),
+    }
+    for p in ALIGN_MODEL_DIR.rglob("*"):
+        if not p.is_file() or p.name.endswith(".part") or p.suffix not in weight_exts:
+            continue
+        try:
+            size = p.stat().st_size
+        except OSError:
+            continue
+        if size <= 1_000_000:
+            continue
+        lower_path = str(p).lower()
+        for lang, patterns in torchaudio_hints.items():
+            if lang not in installed_map and any(pat in lower_path for pat in patterns):
+                installed_map[lang] = {"lang": lang, "dir": str(p.parent), "size_bytes": size}
+        for lang, patterns in hf_cache_hints.items():
+            if lang not in installed_map and any(pat in lower_path for pat in patterns):
+                installed_map[lang] = {"lang": lang, "dir": str(p.parent), "size_bytes": size}
+
+    installed_langs = list(installed_map.values())
+    zh_installed = "zh" in installed_map
     return {
         "dir": str(ALIGN_MODEL_DIR),
         "installed": len(installed_langs) > 0,

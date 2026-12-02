@@ -17,6 +17,7 @@ import time
 import traceback
 import urllib.parse
 import urllib.request
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,7 @@ from model_config import (
     ALIGN_MODEL_DIR,
     MODELSCOPE_ALIGN_REPOS,
     MODELSCOPE_WHISPER_REPOS,
+    NLTK_DATA_DIR,
     ensure_directories,
     find_local_whisper_model_dir,
     get_model_dir,
@@ -45,13 +47,19 @@ def clean_input_text(raw_text: str) -> str:
     # Remove WEBVTT header
     text = re.sub(r"^WEBVTT[^\n]*\n+", "", text, flags=re.IGNORECASE)
 
+    # Only skip bare integer lines when SRT/VTT timestamp arrows actually exist,
+    # so standalone numbers (countdowns, years) in plain text are preserved.
+    has_srt_timestamps = bool(
+        re.search(r"\d{1,2}:\d{2}(?::\d{2})?[,.]\d{3}\s*-->\s*\d{1,2}:\d{2}(?::\d{2})?[,.]\d{3}", text)
+    )
+
     lines = []
     for line in text.split("\n"):
         stripped = line.strip()
         if not stripped:
             continue
-        # Skip SRT sequence numbers
-        if re.fullmatch(r"\d+", stripped):
+        # Skip SRT sequence numbers only in subtitle files
+        if has_srt_timestamps and re.fullmatch(r"\d+", stripped):
             continue
         # Skip SRT/VTT timestamp lines
         if re.search(r"\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[,.]\d{3}", stripped):
@@ -175,18 +183,17 @@ def map_user_sentences_to_asr(
     matcher = difflib.SequenceMatcher(None, user_str, asr_str, autojunk=False)
     blocks = matcher.get_matching_blocks()
 
-    # Build anchor mapping from user char index -> audio time
+    # Build anchor mapping from every matched user char index -> exact ASR audio time
+    # (recording interior block characters preserves real pauses/silences between sentences)
     anchors: list[tuple[int, float]] = [(0, max(0.0, float(asr_segments[0].get("start", 0.0))))]
+    max_asr_idx = len(asr_times) - 1
     for block in blocks:
         if block.size == 0:
             continue
-        u_mid = block.a
-        a_mid = min(block.b, len(asr_times) - 1)
-        anchors.append((u_mid, asr_times[a_mid]))
-        u_end_b = block.a + block.size - 1
-        a_end_b = min(block.b + block.size - 1, len(asr_times) - 1)
-        if u_end_b > u_mid:
-            anchors.append((u_end_b, asr_times[a_end_b]))
+        for offset in range(block.size):
+            u_idx = block.a + offset
+            a_idx = min(block.b + offset, max_asr_idx)
+            anchors.append((u_idx, asr_times[a_idx]))
     anchors.append((len(user_str), min(audio_duration, float(asr_segments[-1].get("end", audio_duration)))))
 
     # Sort and enforce monotonic time
@@ -223,7 +230,9 @@ def map_user_sentences_to_asr(
     mapped: list[dict[str, Any]] = []
     for sent, (u_start, u_end) in zip(user_sentences, sent_spans):
         t_start = interp_time(u_start)
-        t_end = interp_time(max(u_end, u_start + 1))
+        # Use u_end - 1 (last char of current sentence) instead of exclusive u_end
+        # so long silences/interludes before the next sentence don't stretch this segment.
+        t_end = interp_time(max(u_end - 1, u_start))
         # Pad slightly so wav2vec2 aligner captures boundary phonemes cleanly
         pad_start = max(0.0, t_start - 0.35)
         pad_end = min(audio_duration, max(t_end + 0.35, pad_start + 0.5))
@@ -363,10 +372,14 @@ def download_from_modelscope(
     total_bytes = sum(int(f.get("Size") or 0) for f in blobs)
     downloaded_total = 0
 
+    dest_root = dest_dir.resolve()
     for item in blobs:
         rel_path = str(item["Path"]).lstrip("/")
         file_size = int(item.get("Size") or 0)
-        target_path = dest_dir / rel_path
+        target_path = (dest_root / rel_path).resolve()
+        if not target_path.is_relative_to(dest_root):
+            emit("log", message=f"跳过非法路径文件: {rel_path}")
+            continue
         target_path.parent.mkdir(parents=True, exist_ok=True)
 
         # Skip already downloaded files with matching size
@@ -508,6 +521,117 @@ def ensure_whisper_model_ready(
     return model_id, str(model_dir), False
 
 
+class _FallbackSentenceSplitter:
+    """Offline regex fallback implementing NLTK Punkt's span_tokenize interface."""
+
+    _BOUNDARY_RE = re.compile(r"(?<=[。！？!?；;.])\s+")
+
+    def span_tokenize(self, text: str) -> list[tuple[int, int]]:
+        if not text:
+            return []
+        spans: list[tuple[int, int]] = []
+        pos = 0
+        for match in self._BOUNDARY_RE.finditer(text):
+            end = match.start()
+            if end > pos:
+                spans.append((pos, end))
+            pos = match.end()
+        if pos < len(text):
+            spans.append((pos, len(text)))
+        return spans or [(0, len(text))]
+
+
+def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
+    dest_root = dest_dir.resolve()
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for member in zf.infolist():
+            target = (dest_root / member.filename).resolve()
+            if not target.is_relative_to(dest_root):
+                continue
+            if member.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(member, "r") as src, open(target, "wb") as dst:
+                    dst.write(src.read())
+
+
+def ensure_nltk_punkt_tab(install_fallback: bool = True) -> bool:
+    """Ensure NLTK punkt_tab is cached locally under models/nltk_data/ for offline/China use."""
+    NLTK_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    os.environ["NLTK_DATA"] = str(NLTK_DATA_DIR)
+
+    try:
+        import nltk
+    except Exception:
+        return False
+
+    nltk_dir_str = str(NLTK_DATA_DIR)
+    if nltk_dir_str not in nltk.data.path:
+        nltk.data.path.insert(0, nltk_dir_str)
+
+    try:
+        nltk.data.find("tokenizers/punkt_tab/english.pickle")
+        return True
+    except LookupError:
+        pass
+
+    # Try downloading punkt_tab.zip from China-friendly mirror first, then official GitHub
+    urls = [
+        "https://gh-proxy.com/https://raw.githubusercontent.com/nltk/nltk_data/gh-pages/packages/tokenizers/punkt_tab.zip",
+        "https://raw.githubusercontent.com/nltk/nltk_data/gh-pages/packages/tokenizers/punkt_tab.zip",
+    ]
+    tokenizers_dir = NLTK_DATA_DIR / "tokenizers"
+    tokenizers_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = NLTK_DATA_DIR / "punkt_tab.zip.part"
+    headers = {"User-Agent": "Mozilla/5.0 WhisperX-Studio/1.0"}
+
+    for url in urls:
+        try:
+            emit("log", message=f"正在预置离线分词数据 punkt_tab ({url.split('/')[2]})...")
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = resp.read()
+            if len(data) > 50_000:
+                zip_path.write_bytes(data)
+                _safe_extract_zip(zip_path, tokenizers_dir)
+                zip_path.unlink(missing_ok=True)
+                nltk.data.find("tokenizers/punkt_tab/english.pickle")
+                emit("log", message=f"离线分词数据 punkt_tab 已缓存至 {NLTK_DATA_DIR}")
+                return True
+        except Exception:
+            zip_path.unlink(missing_ok=True)
+            continue
+
+    # Last attempt via NLTK built-in downloader
+    try:
+        if nltk.download("punkt_tab", download_dir=nltk_dir_str, quiet=True):
+            nltk.data.find("tokenizers/punkt_tab/english.pickle")
+            return True
+    except Exception:
+        pass
+
+    if install_fallback:
+        try:
+            import whisperx.alignment as wx_align
+
+            orig_load = wx_align.nltk_load
+
+            def _patched_nltk_load(resource_url: str, *args: Any, **kwargs: Any) -> Any:
+                try:
+                    return orig_load(resource_url, *args, **kwargs)
+                except LookupError:
+                    if "punkt_tab" in str(resource_url):
+                        return _FallbackSentenceSplitter()
+                    raise
+
+            wx_align.nltk_load = _patched_nltk_load
+            emit("log", message="提示：未能联网获取 NLTK punkt_tab，已自动启用内置离线分句器，词级音素对齐可正常执行。")
+        except Exception:
+            pass
+    return False
+
+
 def ensure_align_model_local(language_code: str, download_source: str) -> str | None:
     """For domestic ModelScope mode, download wav2vec2 align model locally if mapped."""
     lang_dir = ALIGN_MODEL_DIR / language_code
@@ -520,6 +644,11 @@ def ensure_align_model_local(language_code: str, download_source: str) -> str | 
         emit("log", message=f"正在通过魔搭社区下载 [{language_code}] 音素对齐模型 ({repo_id})...")
         download_from_modelscope(repo_id, lang_dir, pct_start=72, pct_end=84, label=f"对齐模型[{language_code}]")
         return str(lang_dir)
+
+    # For unmapped HF languages (e.g. ko) under domestic ModelScope mode,
+    # automatically use HF-Mirror so downloads succeed without a VPN.
+    if download_source == "modelscope" and not os.environ.get("HF_ENDPOINT"):
+        os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
 
     return None
 
@@ -689,6 +818,7 @@ def run_alignment(args: argparse.Namespace) -> None:
         message=f"正在准备 [{detected_lang}] 音素级对齐模型（存储于 models/align/）...",
     )
     try:
+        ensure_nltk_punkt_tab(install_fallback=True)
         local_align_path = ensure_align_model_local(detected_lang, args.download_source)
         align_model, metadata = whisperx.load_align_model(
             language_code=detected_lang,
@@ -739,6 +869,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="WhisperX Audio-Text Alignment Worker")
     parser.add_argument("--download-only", action="store_true", help="Only download the selected WhisperX model")
     parser.add_argument("--download-align-only", action="store_true", help="Only download the wav2vec2 align model")
+    parser.add_argument("--prepare-nltk", action="store_true", help="Pre-download NLTK punkt_tab for offline use")
     parser.add_argument("--audio", type=str, default="", help="Path to audio/video file")
     parser.add_argument("--text-file", type=str, default="", help="Path to UTF-8 reference text file")
     parser.add_argument("--output", type=str, default="", help="Path to output JSON file")
@@ -770,7 +901,11 @@ def main() -> None:
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
     try:
-        if args.download_align_only:
+        if args.prepare_nltk:
+            ensure_directories()
+            ok = ensure_nltk_punkt_tab(install_fallback=False)
+            emit("done", nltk_ready=ok, nltk_dir=str(NLTK_DATA_DIR))
+        elif args.download_align_only:
             run_download_align_only(args)
         elif args.download_only:
             run_download_only(args)

@@ -1,10 +1,13 @@
 # ==============================================================================
-# Auto-installed Runtime Environment (PyTorch / WhisperX / Python venv)
+# Auto-installed Runtime Environment (Portable Python / PyTorch / WhisperX)
 # ==============================================================================
+.runtime/
 .venv/
 venv/
 env/
 ENV/
+.env
+.env.*
 
 # ==============================================================================
 # Auto-downloaded Models (WhisperX & wav2vec2 Alignment Models)

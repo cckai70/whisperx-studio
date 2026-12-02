@@ -25,11 +25,14 @@ from typing import Any
 
 from model_config import (
     ALIGN_MODEL_DIR,
+    ALLOWED_PIP_MIRRORS,
     BASE_DIR,
     MODEL_TIER_IDS,
     MODEL_TIERS,
     OUTPUTS_DIR,
+    RUNTIME_PYTHON_DIR,
     SUPPORTED_LANGUAGES,
+    TORCH_INDEX_MAP,
     UPLOADS_DIR,
     VENV_DIR,
     WEB_DIR,
@@ -80,8 +83,12 @@ class JobState:
 JOBS: dict[str, JobState] = {}
 MEDIA_REGISTRY: dict[str, dict[str, Any]] = {}
 ENV_CACHE_LOCK = threading.Lock()
+ENV_PROBE_CACHE: dict[str, Any] = {"ts": 0.0, "key": None, "data": None}
+ENV_CACHE_TTL = 60.0
 INSTALL_LOCK = threading.Lock()
 ACTIVE_INSTALL_JOB_ID: str | None = None
+WORKER_LOCK = threading.Lock()
+ACTIVE_WORKER_JOB_ID: str | None = None
 PID_FILE = BASE_DIR / ".server.pid"
 LOG_FILE = BASE_DIR / "server.log"
 HISTORY_FILE = OUTPUTS_DIR / "history.json"
@@ -90,6 +97,63 @@ SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt"
 MIN_PYTHON_VERSION = (3, 10)
 MAX_PYTHON_VERSION = (3, 12)
 SUPPORTED_PYTHON_LABEL = "Python 3.10 – 3.12"
+MEDIA_ID_RE = re.compile(r"^[a-f0-9]{12}$")
+RECORD_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{4,64}$")
+LANG_CODE_RE = re.compile(r"^[a-z]{2,5}$")
+
+
+def invalidate_env_cache() -> None:
+    with ENV_CACHE_LOCK:
+        ENV_PROBE_CACHE["ts"] = 0.0
+        ENV_PROBE_CACHE["key"] = None
+        ENV_PROBE_CACHE["data"] = None
+
+
+def prune_finished_jobs(max_keep: int = 50) -> None:
+    if len(JOBS) <= max_keep:
+        return
+    removable = [jid for jid, j in JOBS.items() if j.status != "running"]
+    for jid in removable[: max(0, len(JOBS) - max_keep)]:
+        JOBS.pop(jid, None)
+
+
+def terminate_process_tree(proc: subprocess.Popen[Any] | None) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=5,
+                check=False,
+                creationflags=SUBPROCESS_FLAGS,
+            )
+        else:
+            proc.terminate()
+    except Exception:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+
+
+def get_base_python() -> Path:
+    """Return the preferred CLI Python interpreter for creating .venv."""
+    if os.name == "nt":
+        runtime_py = RUNTIME_PYTHON_DIR / "python.exe"
+        if runtime_py.is_file():
+            return runtime_py
+        cur = Path(sys.executable)
+        if cur.name.lower() == "pythonw.exe":
+            sibling = cur.with_name("python.exe")
+            if sibling.is_file():
+                return sibling
+        return cur
+    runtime_py = RUNTIME_PYTHON_DIR / "bin" / "python3"
+    if runtime_py.is_file():
+        return runtime_py
+    return Path(sys.executable)
 
 
 def evaluate_python_version(version_info: tuple[int, ...] | list[int] | None) -> dict[str, Any]:
@@ -193,7 +257,7 @@ def probe_python_whisperx(python_exe: Path) -> dict[str, Any]:
             [str(python_exe), "-c", probe_code],
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=45,
             check=False,
             creationflags=SUBPROCESS_FLAGS,
         )
@@ -205,21 +269,51 @@ def probe_python_whisperx(python_exe: Path) -> dict[str, Any]:
     return {"ready": False}
 
 
-def get_env_status() -> dict[str, Any]:
-    global ACTIVE_INSTALL_JOB_ID
+def _get_cached_probe(force_refresh: bool = False) -> tuple[dict[str, Any], str | None, bool, str]:
+    """Return cached (info, source, has_gpu, gpu_name) to avoid spawning torch/whisperx on every request."""
     venv_py = get_venv_python()
-    ffmpeg_path = shutil.which("ffmpeg")
-    has_gpu, gpu_name = detect_nvidia_gpu()
+    venv_mtime = 0.0
+    if venv_py.exists():
+        try:
+            venv_mtime = venv_py.stat().st_mtime
+        except OSError:
+            pass
+    cache_key = (venv_py.exists(), round(venv_mtime, 2))
+    now = time.monotonic()
 
+    with ENV_CACHE_LOCK:
+        if (
+            not force_refresh
+            and ENV_PROBE_CACHE["data"] is not None
+            and ENV_PROBE_CACHE["key"] == cache_key
+            and (now - ENV_PROBE_CACHE["ts"]) < ENV_CACHE_TTL
+        ):
+            return ENV_PROBE_CACHE["data"]
+
+    has_gpu, gpu_name = detect_nvidia_gpu()
     info = probe_python_whisperx(venv_py)
     source = "venv" if info.get("ready") else None
 
     # Fallback: check current Python interpreter if .venv isn't ready yet
     if not info.get("ready"):
-        sys_info = probe_python_whisperx(Path(sys.executable))
+        sys_info = probe_python_whisperx(get_base_python())
         if sys_info.get("ready"):
             info = sys_info
             source = "system"
+
+    result = (info, source, has_gpu, gpu_name)
+    with ENV_CACHE_LOCK:
+        ENV_PROBE_CACHE["ts"] = time.monotonic()
+        ENV_PROBE_CACHE["key"] = cache_key
+        ENV_PROBE_CACHE["data"] = result
+    return result
+
+
+def get_env_status(force_refresh: bool = False) -> dict[str, Any]:
+    global ACTIVE_INSTALL_JOB_ID
+    venv_py = get_venv_python()
+    ffmpeg_path = shutil.which("ffmpeg")
+    info, source, has_gpu, gpu_name = _get_cached_probe(force_refresh=force_refresh)
 
     installing = False
     if ACTIVE_INSTALL_JOB_ID and ACTIVE_INSTALL_JOB_ID in JOBS:
@@ -234,10 +328,13 @@ def get_env_status() -> dict[str, Any]:
     else:
         py_compat = host_py_compat
 
+    runtime_py = RUNTIME_PYTHON_DIR / ("python.exe" if os.name == "nt" else "bin/python3")
+
     return {
         "ready": bool(info.get("ready")),
         "source": source,
-        "python_path": info.get("python") or str(venv_py if venv_py.exists() else sys.executable),
+        "runtime_managed": runtime_py.is_file(),
+        "python_path": info.get("python") or str(venv_py if venv_py.exists() else get_base_python()),
         "python_version": py_compat["version"],
         "python_compatible": py_compat["compatible"],
         "python_compat_status": py_compat["status"],
@@ -260,19 +357,27 @@ def get_env_status() -> dict[str, Any]:
 
 
 def resolve_worker_python() -> Path | None:
-    venv_py = get_venv_python()
-    if probe_python_whisperx(venv_py).get("ready"):
-        return venv_py
-    sys_py = Path(sys.executable)
-    if probe_python_whisperx(sys_py).get("ready"):
-        return sys_py
+    info, source, _, _ = _get_cached_probe(force_refresh=False)
+    if info.get("ready"):
+        if source == "venv":
+            venv_py = get_venv_python()
+            if venv_py.exists():
+                return venv_py
+        py_path = info.get("python")
+        if py_path and Path(py_path).exists():
+            return Path(py_path)
+    # One fresh check in case .venv was created externally
+    info, source, _, _ = _get_cached_probe(force_refresh=True)
+    if info.get("ready"):
+        return get_venv_python() if source == "venv" else get_base_python()
     return None
 
 
 def run_install_worker(job: JobState, device_mode: str, pip_mirror: str, align_lang: str = "zh") -> None:
-    """Create .venv, install PyTorch + WhisperX, and download the alignment model with live log streaming."""
+    """Create .venv, install PyTorch + WhisperX, prepare NLTK, and download the alignment model."""
     global ACTIVE_INSTALL_JOB_ID
     try:
+        base_py = get_base_python()
         venv_py = get_venv_python()
         target_py_compat = (
             evaluate_python_version(probe_python_whisperx(venv_py).get("python_version_info"))
@@ -287,17 +392,19 @@ def run_install_worker(job: JobState, device_mode: str, pip_mirror: str, align_l
         if device_mode == "auto":
             has_gpu, gpu_name = detect_nvidia_gpu()
             if has_gpu:
-                device_mode = "cuda121"
-                job.push("log", {"message": f"检测到 NVIDIA GPU ({gpu_name})，将安装 CUDA 12.1 版本 PyTorch。"})
+                device_mode = "cuda126"
+                job.push("log", {"message": f"检测到 NVIDIA GPU ({gpu_name})，将安装 CUDA 12.6 版本 PyTorch（兼容 WhisperX 3.8+）。"})
             else:
                 device_mode = "cpu"
                 job.push("log", {"message": "未检测到 NVIDIA GPU，将安装 CPU 优化版本 PyTorch。"})
+        elif device_mode in {"cuda118", "cuda121", "cuda124"}:
+            job.push("log", {"message": f"[提示] 当前选择了 {device_mode}；WhisperX 3.8+ 需要 PyTorch 2.8+，推荐选择 CUDA 12.6 或 CUDA 12.8 以避免被回退为 CPU 版本。"})
 
         # Step 1: Create virtual environment
         if not venv_py.exists():
             job.push("progress", {"percent": 10, "stage": "venv", "message": f"正在创建独立虚拟环境: {VENV_DIR}"})
             proc = subprocess.Popen(
-                [sys.executable, "-m", "venv", str(VENV_DIR)],
+                [str(base_py), "-m", "venv", str(VENV_DIR)],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -343,36 +450,63 @@ def run_install_worker(job: JobState, device_mode: str, pip_mirror: str, align_l
                 raise RuntimeError(f"{title} 失败（退出码 {rc}）。")
 
         # Step 2: Upgrade pip/wheel
-        run_pip(25, "pip", "正在升级 pip 与基础构建工具...", pip_base + ["pip", "setuptools", "wheel"] + mirror_args)
+        run_pip(22, "pip", "正在升级 pip 与基础构建工具...", pip_base + ["pip", "setuptools", "wheel"] + mirror_args)
 
-        # Step 3: Install PyTorch + torchaudio
-        torch_index_map = {
-            "cpu": "https://download.pytorch.org/whl/cpu",
-            "cuda118": "https://download.pytorch.org/whl/cu118",
-            "cuda121": "https://download.pytorch.org/whl/cu121",
-            "cuda124": "https://download.pytorch.org/whl/cu124",
-        }
-        torch_index = torch_index_map.get(device_mode, torch_index_map["cpu"])
+        # Step 3: Install PyTorch + torchaudio + torchvision matching WhisperX 3.8+ (torch~=2.8.0)
+        torch_index = TORCH_INDEX_MAP.get(device_mode, TORCH_INDEX_MAP["cpu"])
+        torch_pkgs = (
+            ["torch~=2.8.0", "torchaudio~=2.8.0", "torchvision~=0.23.0"]
+            if device_mode in {"cpu", "cuda126", "cuda128"}
+            else ["torch", "torchaudio", "torchvision"]
+        )
         run_pip(
-            45,
+            42,
             "torch",
-            f"正在安装 PyTorch & torchaudio ({device_mode})...",
-            [str(venv_py), "-m", "pip", "install", "torch", "torchaudio", "--index-url", torch_index],
+            f"正在安装 PyTorch / torchaudio / torchvision ({device_mode})...",
+            [str(venv_py), "-m", "pip", "install", *torch_pkgs, "--index-url", torch_index],
         )
 
-        # Step 4: Install WhisperX
+        # Step 4: Install WhisperX while keeping the selected PyTorch index so CUDA wheels aren't overwritten by CPU PyPI wheels
         run_pip(
-            75,
+            66,
             "whisperx",
             "正在安装 WhisperX 及其依赖（faster-whisper / ctranslate2 / transformers 等）...",
-            [str(venv_py), "-m", "pip", "install", "whisperx"] + mirror_args,
+            [str(venv_py), "-m", "pip", "install", "whisperx"] + mirror_args + ["--extra-index-url", torch_index],
         )
 
-        # Step 5: Verify WhisperX
-        job.push("progress", {"percent": 75, "stage": "verify", "message": "正在校验 WhisperX 运行环境..."})
+        # Step 5: Verify WhisperX & prepare offline NLTK punkt_tab data
+        job.push("progress", {"percent": 74, "stage": "verify", "message": "正在校验 WhisperX 运行环境..."})
+        invalidate_env_cache()
         check = probe_python_whisperx(venv_py)
         if not check.get("ready"):
             raise RuntimeError(f"安装完成但导入 WhisperX 失败: {check.get('whisperx_error', '未知错误')}")
+
+        job.push("progress", {"percent": 76, "stage": "nltk", "message": "正在预置离线分词数据 (NLTK punkt_tab)..."})
+        nltk_env = os.environ.copy()
+        nltk_env["PYTHONUTF8"] = "1"
+        nltk_env["PYTHONIOENCODING"] = "utf-8"
+        nltk_proc = subprocess.Popen(
+            [str(venv_py), str(BASE_DIR / "align_worker.py"), "--prepare-nltk"],
+            cwd=str(BASE_DIR),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=nltk_env,
+            creationflags=SUBPROCESS_FLAGS,
+        )
+        job.process = nltk_proc
+        for line in nltk_proc.stdout or []:
+            cleaned = line.rstrip("\r\n")
+            if cleaned.startswith("__PROGRESS__:"):
+                try:
+                    payload = json.loads(cleaned[len("__PROGRESS__:"):])
+                    if payload.get("event") == "log" and payload.get("message"):
+                        job.push("log", {"message": payload["message"]})
+                except json.JSONDecodeError:
+                    pass
+        nltk_proc.wait()
 
         # Step 6: Download alignment model together with environment
         if align_lang and align_lang != "none":
@@ -433,6 +567,7 @@ def run_install_worker(job: JobState, device_mode: str, pip_mirror: str, align_l
             if rc != 0:
                 raise RuntimeError(f"下载 [{align_lang}] 音素对齐模型失败（退出码 {rc}），可稍后重新点击安装断点续传。")
 
+        fresh_env = get_env_status(force_refresh=True)
         job.push(
             "progress",
             {
@@ -441,8 +576,8 @@ def run_install_worker(job: JobState, device_mode: str, pip_mirror: str, align_l
                 "message": f"WhisperX 环境与对齐模型安装完成！PyTorch {check.get('torch')} | CUDA: {check.get('cuda')}",
             },
         )
-        job.push("done", {"env": get_env_status()})
-        job.finish("done", result={"env": get_env_status()})
+        job.push("done", {"env": fresh_env})
+        job.finish("done", result={"env": fresh_env})
     except Exception as exc:
         if job.status != "cancelled":
             job.push("error", {"message": str(exc)})
@@ -450,6 +585,7 @@ def run_install_worker(job: JobState, device_mode: str, pip_mirror: str, align_l
     finally:
         job.process = None
         ACTIVE_INSTALL_JOB_ID = None
+        invalidate_env_cache()
 
 
 def load_history_records() -> list[dict[str, Any]]:
@@ -496,6 +632,7 @@ def run_worker_subprocess(
     on_success: Any = None,
 ) -> None:
     """Execute align_worker.py and forward its structured progress events."""
+    global ACTIVE_WORKER_JOB_ID
     try:
         env = os.environ.copy()
         env["PYTHONUTF8"] = "1"
@@ -562,6 +699,9 @@ def run_worker_subprocess(
             job.finish("error")
     finally:
         job.process = None
+        with WORKER_LOCK:
+            if ACTIVE_WORKER_JOB_ID == job.job_id:
+                ACTIVE_WORKER_JOB_ID = None
 
 
 def format_models_payload() -> dict[str, Any]:
@@ -608,12 +748,41 @@ class AlignmentHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length)
         return json.loads(raw.decode("utf-8"))
 
+    def check_local_origin(self) -> bool:
+        """Block cross-site CSRF / DNS-rebinding requests on mutating endpoints."""
+        host_header = (self.headers.get("Host") or "").strip().lower()
+        origin = (self.headers.get("Origin") or "").strip()
+        sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+
+        if sec_fetch_site and sec_fetch_site not in {"same-origin", "none"}:
+            self.close_connection = True
+            self.send_json({"error": "拒绝跨站请求 (CSRF protection)"}, status=403)
+            return False
+
+        if origin:
+            parsed_origin = urllib.parse.urlparse(origin)
+            origin_host = (parsed_origin.netloc or "").strip().lower()
+            if not origin_host or origin_host != host_header:
+                self.close_connection = True
+                self.send_json({"error": "拒绝跨站来源请求 (Origin mismatch)"}, status=403)
+                return False
+
+        return True
+
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
+        if path == "/favicon.ico":
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
         if path == "/api/env/status":
-            self.send_json(get_env_status())
+            qs = urllib.parse.parse_qs(parsed.query)
+            refresh = qs.get("refresh", ["0"])[0] in {"1", "true", "yes"}
+            self.send_json(get_env_status(force_refresh=refresh))
             return
 
         if path == "/api/models":
@@ -643,6 +812,8 @@ class AlignmentHandler(BaseHTTPRequestHandler):
         self.handle_static(path)
 
     def do_POST(self) -> None:
+        if not self.check_local_origin():
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
@@ -673,7 +844,22 @@ class AlignmentHandler(BaseHTTPRequestHandler):
 
         self.send_json({"error": "Not found"}, status=404)
 
+    def do_PUT(self) -> None:
+        if not self.check_local_origin():
+            return
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        if path.startswith("/api/history/"):
+            record_id = path[len("/api/history/") :].strip("/")
+            self.handle_history_update(record_id)
+            return
+
+        self.send_json({"error": "Not found"}, status=404)
+
     def do_DELETE(self) -> None:
+        if not self.check_local_origin():
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
@@ -686,8 +872,9 @@ class AlignmentHandler(BaseHTTPRequestHandler):
 
     def handle_static(self, path: str) -> None:
         rel = "index.html" if path in ("", "/") else path.lstrip("/")
-        file_path = (WEB_DIR / rel).resolve()
-        if not str(file_path).startswith(str(WEB_DIR.resolve())) or not file_path.is_file():
+        web_root = WEB_DIR.resolve()
+        file_path = (web_root / rel).resolve()
+        if not file_path.is_relative_to(web_root) or not file_path.is_file():
             self.send_json({"error": "File not found"}, status=404)
             return
         mime, _ = mimetypes.guess_type(str(file_path))
@@ -722,10 +909,21 @@ class AlignmentHandler(BaseHTTPRequestHandler):
             except Exception:
                 body = {}
 
-            device_mode = str(body.get("device_mode", "auto"))
+            device_mode = str(body.get("device_mode", "auto")).strip() or "auto"
             pip_mirror = str(body.get("pip_mirror", "")).strip()
             align_lang = str(body.get("align_lang", "zh")).strip() or "zh"
 
+            if device_mode != "auto" and device_mode not in TORCH_INDEX_MAP:
+                self.send_json({"error": f"不支持的 PyTorch 后端: {device_mode}"}, status=400)
+                return
+            if pip_mirror not in ALLOWED_PIP_MIRRORS:
+                self.send_json({"error": "不支持的 PyPI 镜像源地址，请从内置可信镜像列表中选择。"}, status=400)
+                return
+            if align_lang != "none" and not LANG_CODE_RE.fullmatch(align_lang):
+                self.send_json({"error": f"无效的对齐语言代码: {align_lang}"}, status=400)
+                return
+
+            prune_finished_jobs()
             job_id = f"install_{uuid.uuid4().hex[:10]}"
             job = JobState(job_id, "install")
             JOBS[job_id] = job
@@ -740,6 +938,7 @@ class AlignmentHandler(BaseHTTPRequestHandler):
             self.send_json({"job_id": job_id})
 
     def handle_model_download(self) -> None:
+        global ACTIVE_WORKER_JOB_ID
         try:
             body = self.read_json_body()
         except Exception:
@@ -753,15 +952,24 @@ class AlignmentHandler(BaseHTTPRequestHandler):
         if model_id not in MODEL_TIER_IDS:
             self.send_json({"error": f"不支持的模型等级: {model_id}"}, status=400)
             return
+        if download_source not in {"modelscope", "hf_mirror", "huggingface"}:
+            self.send_json({"error": f"不支持的下载源: {download_source}"}, status=400)
+            return
 
         worker_py = resolve_worker_python()
         if not worker_py:
             self.send_json({"error": "尚未安装 WhisperX 运行环境，请先点击「一键安装运行环境」。"}, status=400)
             return
 
-        job_id = f"dl_{uuid.uuid4().hex[:10]}"
-        job = JobState(job_id, "download")
-        JOBS[job_id] = job
+        with WORKER_LOCK:
+            if ACTIVE_WORKER_JOB_ID and ACTIVE_WORKER_JOB_ID in JOBS and JOBS[ACTIVE_WORKER_JOB_ID].status == "running":
+                self.send_json({"error": "已有下载或对齐任务正在运行，请等待完成或先取消当前任务。"}, status=409)
+                return
+            prune_finished_jobs()
+            job_id = f"dl_{uuid.uuid4().hex[:10]}"
+            job = JobState(job_id, "download")
+            JOBS[job_id] = job
+            ACTIVE_WORKER_JOB_ID = job_id
 
         cmd = [
             str(worker_py),
@@ -833,6 +1041,9 @@ class AlignmentHandler(BaseHTTPRequestHandler):
         self.send_json(meta)
 
     def handle_media_stream(self, media_id: str) -> None:
+        if not MEDIA_ID_RE.fullmatch(media_id):
+            self.send_json({"error": "无效的媒体 ID"}, status=400)
+            return
         meta = MEDIA_REGISTRY.get(media_id)
         if not meta:
             # Also try locating on disk after server restart
@@ -844,8 +1055,8 @@ class AlignmentHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": "媒体文件不存在"}, status=404)
                 return
 
-        file_path = Path(meta["path"])
-        if not file_path.is_file():
+        file_path = Path(meta["path"]).resolve()
+        if not file_path.is_relative_to(UPLOADS_DIR.resolve()) or not file_path.is_file():
             self.send_json({"error": "媒体文件不存在"}, status=404)
             return
 
@@ -898,6 +1109,7 @@ class AlignmentHandler(BaseHTTPRequestHandler):
             pass
 
     def handle_align(self) -> None:
+        global ACTIVE_WORKER_JOB_ID
         try:
             body = self.read_json_body()
         except Exception:
@@ -907,7 +1119,7 @@ class AlignmentHandler(BaseHTTPRequestHandler):
         media_id = str(body.get("media_id", "")).strip()
         text = str(body.get("text", ""))
         model_id = str(body.get("model", "base")).strip()
-        language = str(body.get("language", "auto")).strip()
+        language = str(body.get("language", "auto")).strip() or "auto"
         device = str(body.get("device", "auto")).strip()
         mode = str(body.get("mode", "asr_align")).strip()
         download_source = str(body.get("download_source", "modelscope")).strip() or "modelscope"
@@ -917,10 +1129,25 @@ class AlignmentHandler(BaseHTTPRequestHandler):
         if model_id not in MODEL_TIER_IDS:
             self.send_json({"error": f"不支持的模型等级: {model_id}"}, status=400)
             return
+        if download_source not in {"modelscope", "hf_mirror", "huggingface"}:
+            self.send_json({"error": f"不支持的下载源: {download_source}"}, status=400)
+            return
+        if not MEDIA_ID_RE.fullmatch(media_id):
+            self.send_json({"error": "请先上传或拖拽 MP3/MP4 音视频文件。"}, status=400)
+            return
 
         meta = MEDIA_REGISTRY.get(media_id)
         if not meta or not Path(meta["path"]).is_file():
             self.send_json({"error": "请先上传或拖拽 MP3/MP4 音视频文件。"}, status=400)
+            return
+
+        if not shutil.which("ffmpeg"):
+            self.send_json(
+                {
+                    "error": "未检测到 FFmpeg，无法解码音视频。请先安装 FFmpeg（Windows 可在终端运行 winget install Gyan.FFmpeg）并重启工作台。"
+                },
+                status=400,
+            )
             return
 
         worker_py = resolve_worker_python()
@@ -929,9 +1156,15 @@ class AlignmentHandler(BaseHTTPRequestHandler):
             return
 
         ensure_directories()
-        job_id = f"align_{uuid.uuid4().hex[:10]}"
-        job = JobState(job_id, "align")
-        JOBS[job_id] = job
+        with WORKER_LOCK:
+            if ACTIVE_WORKER_JOB_ID and ACTIVE_WORKER_JOB_ID in JOBS and JOBS[ACTIVE_WORKER_JOB_ID].status == "running":
+                self.send_json({"error": "已有下载或对齐任务正在运行，请等待完成或先取消当前任务。"}, status=409)
+                return
+            prune_finished_jobs()
+            job_id = f"align_{uuid.uuid4().hex[:10]}"
+            job = JobState(job_id, "align")
+            JOBS[job_id] = job
+            ACTIVE_WORKER_JOB_ID = job_id
 
         text_file = OUTPUTS_DIR / f"{job_id}_text.txt"
         output_file = OUTPUTS_DIR / f"{job_id}_result.json"
@@ -1006,6 +1239,9 @@ class AlignmentHandler(BaseHTTPRequestHandler):
         self.send_json({"records": out, "cache_bytes": compute_cache_bytes()})
 
     def handle_history_detail(self, record_id: str) -> None:
+        if not RECORD_ID_RE.fullmatch(record_id):
+            self.send_json({"error": "无效的记录 ID"}, status=400)
+            return
         records = load_history_records()
         rec = next((r for r in records if r.get("id") == record_id), None)
         if not rec:
@@ -1026,7 +1262,11 @@ class AlignmentHandler(BaseHTTPRequestHandler):
             ref_text = text_file.read_text(encoding="utf-8", errors="replace")
 
         media_id = rec.get("media_id", "")
-        media_matches = list(UPLOADS_DIR.glob(f"{media_id}.*")) if media_id else []
+        media_matches = (
+            list(UPLOADS_DIR.glob(f"{media_id}.*"))
+            if media_id and MEDIA_ID_RE.fullmatch(media_id)
+            else []
+        )
         media_exists = bool(media_matches)
         if media_exists and media_id not in MEDIA_REGISTRY:
             p = media_matches[0]
@@ -1047,7 +1287,52 @@ class AlignmentHandler(BaseHTTPRequestHandler):
             "result": result_data,
         })
 
+    def handle_history_update(self, record_id: str) -> None:
+        if not RECORD_ID_RE.fullmatch(record_id):
+            self.send_json({"error": "无效的记录 ID"}, status=400)
+            return
+        try:
+            body = self.read_json_body()
+        except Exception:
+            self.send_json({"error": "Invalid JSON"}, status=400)
+            return
+
+        segments = body.get("segments")
+        if not isinstance(segments, list):
+            self.send_json({"error": "无效的字幕列表"}, status=400)
+            return
+
+        records = load_history_records()
+        rec = next((r for r in records if r.get("id") == record_id), None)
+        if not rec:
+            self.send_json({"error": "记录不存在"}, status=404)
+            return
+
+        result_file_str = rec.get("result_file", "")
+        result_file = Path(result_file_str).resolve() if result_file_str else (OUTPUTS_DIR / f"{record_id}_result.json").resolve()
+        if not result_file.is_relative_to(OUTPUTS_DIR.resolve()):
+            self.send_json({"error": "非法结果文件路径"}, status=400)
+            return
+
+        payload: dict[str, Any] = {}
+        if result_file.is_file():
+            try:
+                loaded = json.loads(result_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    payload = loaded
+            except Exception:
+                payload = {}
+        payload["segments"] = segments
+        result_file.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        rec["segment_count"] = len(segments)
+        save_history_records(records)
+        self.send_json({"ok": True, "segment_count": len(segments)})
+
     def handle_history_delete(self, record_id: str) -> None:
+        if not RECORD_ID_RE.fullmatch(record_id):
+            self.send_json({"error": "无效的记录 ID"}, status=400)
+            return
         records = load_history_records()
         target = next((r for r in records if r.get("id") == record_id), None)
         if not target:
@@ -1061,14 +1346,16 @@ class AlignmentHandler(BaseHTTPRequestHandler):
             p_str = target.get(key)
             if p_str:
                 try:
-                    Path(p_str).unlink(missing_ok=True)
+                    p = Path(p_str).resolve()
+                    if p.is_relative_to(OUTPUTS_DIR.resolve()):
+                        p.unlink(missing_ok=True)
                 except OSError:
                     pass
 
         # Remove uploaded media file if no other record references it
         media_id = target.get("media_id", "")
         still_used = any(r.get("media_id") == media_id for r in remaining)
-        if media_id and not still_used:
+        if media_id and MEDIA_ID_RE.fullmatch(media_id) and not still_used:
             for m in UPLOADS_DIR.glob(f"{media_id}.*"):
                 try:
                     m.unlink(missing_ok=True)
@@ -1096,16 +1383,16 @@ class AlignmentHandler(BaseHTTPRequestHandler):
         self.send_json({"ok": True, "cache_bytes": compute_cache_bytes()})
 
     def handle_job_cancel(self, job_id: str) -> None:
+        global ACTIVE_WORKER_JOB_ID
         job = JOBS.get(job_id)
         if not job:
             self.send_json({"error": "任务不存在"}, status=404)
             return
         job.status = "cancelled"
-        if job.process and job.process.poll() is None:
-            try:
-                job.process.terminate()
-            except Exception:
-                pass
+        terminate_process_tree(job.process)
+        with WORKER_LOCK:
+            if ACTIVE_WORKER_JOB_ID == job_id:
+                ACTIVE_WORKER_JOB_ID = None
         job.push("cancelled", {"message": "任务已取消"})
         job.finish("cancelled")
         self.send_json({"ok": True})
@@ -1151,6 +1438,18 @@ class AlignmentHandler(BaseHTTPRequestHandler):
             pass
 
 
+class QuietThreadingHTTPServer(ThreadingHTTPServer):
+    """Suppress benign client-disconnect tracebacks (e.g. WinError 10053 during media seeking)."""
+
+    daemon_threads = True
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc_type, _, _ = sys.exc_info()
+        if exc_type and issubclass(exc_type, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
+
+
 def main() -> None:
     import argparse
 
@@ -1170,7 +1469,7 @@ def main() -> None:
 
     ensure_directories()
     try:
-        server = ThreadingHTTPServer((args.host, args.port), AlignmentHandler)
+        server = QuietThreadingHTTPServer((args.host, args.port), AlignmentHandler)
     except OSError:
         # Already running on this port — just open the browser and exit cleanly
         if not args.no_browser:
@@ -1186,7 +1485,7 @@ def main() -> None:
     if not host_py_compat["compatible"]:
         print(f"  [警告] {host_py_compat['warning']}")
     print(f"  模型独立目录根路径: {BASE_DIR / 'models'}")
-    print("  运行 stop.bat 可静默停止服务")
+    print("  运行 stop.bat 可静默停止服务" if os.name == "nt" else "  按 Ctrl+C 停止服务")
     print("=" * 60, flush=True)
 
     if not args.no_browser:

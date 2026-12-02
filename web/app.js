@@ -10,6 +10,7 @@ const state = {
   activeSegmentIdx: -1,
   activeWordKey: "",
   activeJobId: null,
+  activeRecordId: null,
   activeEventSource: null,
   installEventSource: null,
   editingSegId: null,
@@ -102,9 +103,10 @@ function getActiveMediaEl() {
 /* ============================================================================
    Environment Status & One-Click Installer
    ============================================================================ */
-async function fetchEnvStatus() {
+async function fetchEnvStatus(forceRefresh = false) {
   try {
-    const res = await fetch("/api/env/status");
+    const url = forceRefresh ? "/api/env/status?refresh=1" : "/api/env/status";
+    const res = await fetch(url);
     const env = await res.json();
     state.env = env;
     renderEnvStatus(env);
@@ -148,7 +150,14 @@ function renderEnvStatus(env) {
     pill.classList.add("env-ready");
     const hw = env.cuda_available ? "CUDA GPU" : "CPU";
     text.textContent = `WhisperX 就绪 (${hw})`;
-    banner.classList.add("hidden");
+    if (env.ffmpeg_available === false) {
+      banner.classList.remove("hidden");
+      bannerBadge.textContent = "缺少 FFmpeg";
+      bannerText.textContent = "未检测到 FFmpeg 解码器，音视频对齐将无法读取媒体文件。Windows 可在终端执行 winget install Gyan.FFmpeg 后重启工作台。";
+      bannerBtn.textContent = "查看环境详情";
+    } else {
+      banner.classList.add("hidden");
+    }
   } else {
     pill.classList.add("env-missing");
     text.textContent = "未安装 WhisperX 环境";
@@ -177,8 +186,9 @@ function renderEnvStatus(env) {
     ? "已安装 (" + alignInfo.languages.map((x) => `${x.lang} · ${formatBytes(x.size_bytes)}`).join(", ") + ")"
     : "未安装（点击下方按钮一并下载）";
 
+  const runtimeTag = env.runtime_managed ? "内置免安装 " : "";
   const pyStatusText = pyCompat
-    ? `Python ${pyVer} · 兼容 (${pyRec.replace(/^Python\s*/i, "")})`
+    ? `${runtimeTag}Python ${pyVer} · 兼容 (${pyRec.replace(/^Python\s*/i, "")})`
     : `Python ${pyVer} · 不兼容 (需 ${pyRec.replace(/^Python\s*/i, "")})`;
 
   $("envDetailGrid").innerHTML = `
@@ -211,7 +221,7 @@ function renderEnvStatus(env) {
 
 function openInstallModal() {
   $("installModal").classList.remove("hidden");
-  fetchEnvStatus();
+  fetchEnvStatus(true);
 }
 
 function closeInstallModal() {
@@ -520,6 +530,11 @@ async function startAlignment() {
     toast("尚未安装 WhisperX 运行环境，请先一键安装", "info");
     return;
   }
+  if (state.env.ffmpeg_available === false) {
+    openInstallModal();
+    toast("未检测到 FFmpeg，请先安装 FFmpeg（如 winget install Gyan.FFmpeg）并重启工作台", "error");
+    return;
+  }
 
   const downloadSource = $("downloadSourceSelect").value;
   setJobRunningUI(true, "正在启动 WhisperX 音文对齐任务...");
@@ -545,6 +560,7 @@ async function startAlignment() {
     attachJobStream(data.job_id, (payload) => {
       const result = payload.result || payload;
       state.segments = result.segments || [];
+      state.activeRecordId = data.job_id;
       state.activeSegmentIdx = -1;
       renderSubtitleList();
       fetchModels(); // Refresh installed model badges if auto-downloaded
@@ -838,24 +854,70 @@ function renderSubtitleList() {
   });
 
   // Inline editing
+  const saveInlineEdit = (idx) => {
+    const seg = state.segments[idx];
+    const input = list.querySelector(`.sub-edit-input[data-edit-idx="${idx}"]`);
+    let changed = false;
+    if (input && input.value.trim() && input.value.trim() !== seg.text) {
+      seg.text = input.value.trim();
+      seg.words = []; // clear word chips after manual text rewrite
+      changed = true;
+    }
+    state.editingSegId = null;
+    renderSubtitleList();
+    if (changed) {
+      persistSubtitleEdits();
+    }
+  };
+
   list.querySelectorAll(".edit-sub-btn").forEach((btn) => {
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
       const idx = Number(btn.dataset.idx);
       const seg = state.segments[idx];
       if (state.editingSegId === seg.id) {
-        const input = list.querySelector(`.sub-edit-input[data-edit-idx="${idx}"]`);
-        if (input && input.value.trim()) {
-          seg.text = input.value.trim();
-          seg.words = []; // clear word chips after manual text rewrite
-        }
-        state.editingSegId = null;
+        saveInlineEdit(idx);
       } else {
         state.editingSegId = seg.id;
+        renderSubtitleList();
+        const input = list.querySelector(`.sub-edit-input[data-edit-idx="${idx}"]`);
+        if (input) {
+          input.focus();
+          input.select();
+        }
       }
-      renderSubtitleList();
     });
   });
+
+  list.querySelectorAll(".sub-edit-input").forEach((input) => {
+    input.addEventListener("keydown", (e) => {
+      const idx = Number(input.dataset.editIdx);
+      if (e.key === "Enter") {
+        e.preventDefault();
+        saveInlineEdit(idx);
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        state.editingSegId = null;
+        renderSubtitleList();
+      }
+    });
+  });
+}
+
+async function persistSubtitleEdits() {
+  if (!state.activeRecordId) return;
+  try {
+    const res = await fetch(`/api/history/${encodeURIComponent(state.activeRecordId)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ segments: state.segments }),
+    });
+    if (res.ok) {
+      toast("字幕修改已同步保存到历史记录", "success");
+    }
+  } catch {
+    // non-fatal
+  }
 }
 
 function downloadFile(filename, content, mime = "text/plain;charset=utf-8") {
@@ -1011,11 +1073,16 @@ async function loadHistoryRecord(recordId) {
       state.selectedModel = rec.model;
       renderModelGrid();
     }
-    if (rec.language) $("languageSelect").value = rec.language;
+    if (rec.language) {
+      const langSel = $("languageSelect");
+      const hasOpt = Array.from(langSel.options).some((opt) => opt.value === rec.language);
+      langSel.value = hasOpt ? rec.language : "auto";
+    }
     if (rec.mode) $("modeSelect").value = rec.mode;
 
     // Restore subtitles
     state.segments = result.segments || [];
+    state.activeRecordId = recordId;
     state.activeSegmentIdx = -1;
     state.editingSegId = null;
     renderSubtitleList();

@@ -3,9 +3,10 @@
 # Recommended: Use the built-in one-click installer in the Web UI or run install_env.bat,
 # which creates an isolated .venv and installs the matching CPU or CUDA PyTorch build automatically.
 
-# PyTorch (install via https://download.pytorch.org/whl/cpu or cu121/cu124)
-torch
-torchaudio
+# PyTorch (install via https://download.pytorch.org/whl/cpu or cu126/cu128 for WhisperX 3.8+)
+torch~=2.8.0
+torchaudio~=2.8.0
+torchvision~=0.23.0
 
 # Forced audio-text alignment engine
 whisperx

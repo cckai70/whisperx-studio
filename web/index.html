@@ -353,9 +353,11 @@
             <select id="installDeviceMode" class="select-input">
               <option value="auto">自动检测硬件 (推荐)</option>
               <option value="cpu">仅 CPU 版本 (无独立显卡)</option>
-              <option value="cuda121">NVIDIA CUDA 12.1</option>
-              <option value="cuda124">NVIDIA CUDA 12.4</option>
-              <option value="cuda118">NVIDIA CUDA 11.8</option>
+              <option value="cuda126">NVIDIA CUDA 12.6 (WhisperX 3.8+ 推荐)</option>
+              <option value="cuda128">NVIDIA CUDA 12.8 (RTX 50 系推荐)</option>
+              <option value="cuda124">NVIDIA CUDA 12.4 (旧版兼容)</option>
+              <option value="cuda121">NVIDIA CUDA 12.1 (旧版兼容)</option>
+              <option value="cuda118">NVIDIA CUDA 11.8 (旧版兼容)</option>
             </select>
           </label>
 
@@ -372,10 +374,13 @@
             <span>一并安装音素对齐模型（存放于 models/align/）</span>
             <select id="installAlignLang" class="select-input">
               <option value="zh" selected>中文音素对齐模型 (zh · wav2vec2 · 约 1.2 GB，推荐)</option>
+              <option value="en">英语音素对齐模型 (en · wav2vec2 · 约 360 MB)</option>
               <option value="ja">日语音素对齐模型 (ja · wav2vec2)</option>
+              <option value="ko">韩语音素对齐模型 (ko · wav2vec2)</option>
               <option value="fr">法语音素对齐模型 (fr · wav2vec2)</option>
               <option value="de">德语音素对齐模型 (de · wav2vec2)</option>
               <option value="es">西班牙语音素对齐模型 (es · wav2vec2)</option>
+              <option value="ru">俄语音素对齐模型 (ru · wav2vec2)</option>
               <option value="none">暂不下载对齐模型（仅安装运行环境）</option>
             </select>
           </label>
