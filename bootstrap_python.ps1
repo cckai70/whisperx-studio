@@ -42,11 +42,18 @@ function Invoke-FileDownload {
     )
     $curl = Get-Command "curl.exe" -ErrorAction SilentlyContinue
     if ($curl) {
-        & $curl.Source -fL --retry 3 --retry-delay 2 --connect-timeout 20 --progress-bar -o $DestPath $Url
-        if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $DestPath) -and ((Get-Item -LiteralPath $DestPath).Length -gt 5000000)) {
+        $prevEap = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = "Continue"
+            & $curl.Source -fL --retry 3 --retry-delay 2 --connect-timeout 20 --progress-bar -o $DestPath $Url
+            $code = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+        if ($code -eq 0 -and (Test-Path -LiteralPath $DestPath) -and ((Get-Item -LiteralPath $DestPath).Length -gt 5000000)) {
             return
         }
-        throw "curl download failed (exit code $LASTEXITCODE)"
+        throw "curl download failed (exit code $code)"
     }
 
     $prevProgress = $ProgressPreference
@@ -120,9 +127,16 @@ function Install-FromNpmMirror {
     Invoke-FileDownload -Url $downloadUrl -DestPath $archivePath
 
     Write-Host "    正在解压便携版 Python 3.12..." -ForegroundColor Gray
-    & $tar.Source -xzf $archivePath -C $extractDir
-    if ($LASTEXITCODE -ne 0) {
-        throw "tar extract failed (exit code $LASTEXITCODE)"
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        & $tar.Source -xzf $archivePath -C $extractDir
+        $tarCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($tarCode -ne 0) {
+        throw "tar extract failed (exit code $tarCode)"
     }
 
     $candidate = Join-Path $extractDir "python"

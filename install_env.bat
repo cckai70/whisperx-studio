@@ -12,25 +12,26 @@ echo.
 set "BASE_PY="
 
 rem 1. Prefer project-local portable Python 3.12
-if exist ".runtime\python\python.exe" (
-    ".runtime\python\python.exe" -c "import sys; raise SystemExit(0 if (3,10) <= sys.version_info[:2] <= (3,12) else 1)" >nul 2>nul
+if exist "%~dp0.runtime\python\python.exe" (
+    call :check_py "%~dp0.runtime\python\python.exe"
     if not errorlevel 1 set "BASE_PY=%~dp0.runtime\python\python.exe"
 )
 
 rem 2. Otherwise auto-download portable Python 3.12
 if not defined BASE_PY (
     powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0bootstrap_python.ps1"
-    if not errorlevel 1 (
-        if exist ".runtime\python\python.exe" set "BASE_PY=%~dp0.runtime\python\python.exe"
+    if exist "%~dp0.runtime\python\python.exe" (
+        call :check_py "%~dp0.runtime\python\python.exe"
+        if not errorlevel 1 set "BASE_PY=%~dp0.runtime\python\python.exe"
     )
 )
 
-rem 3. Offline fallback to real compatible system Python (excluding WindowsApps stub)
+rem 3. Offline fallback to real compatible system Python
 if not defined BASE_PY (
     for /f "delims=" %%i in ('where python 2^>nul') do (
         echo "%%i" | findstr /I /C:"WindowsApps" >nul
         if errorlevel 1 (
-            "%%i" -c "import sys; raise SystemExit(0 if (3,10) <= sys.version_info[:2] <= (3,12) else 1)" >nul 2>nul
+            call :check_py "%%i"
             if not errorlevel 1 (
                 set "BASE_PY=%%i"
                 goto :got_base_py
@@ -51,7 +52,7 @@ echo 使用 Python 运行时: %BASE_PY%
 echo.
 
 if not exist ".venv\Scripts\python.exe" (
-    echo [1/6] 正在创建独立虚拟环境 ^(.venv^)...
+    echo [1/6] 正在创建独立虚拟环境 .venv ...
     "%BASE_PY%" -m venv .venv
     if errorlevel 1 (
         echo [错误] 创建虚拟环境失败！
@@ -59,9 +60,9 @@ if not exist ".venv\Scripts\python.exe" (
         exit /b 1
     )
 ) else (
-    ".venv\Scripts\python.exe" -c "import sys; raise SystemExit(0 if (3,10) <= sys.version_info[:2] <= (3,12) else 1)" >nul 2>nul
+    call :check_py ".venv\Scripts\python.exe"
     if errorlevel 1 (
-        echo [警告] 现有 .venv 的 Python 版本不兼容，正在重建 .venv...
+        echo [警告] 现有 .venv 的 Python 版本不兼容，正在重建 .venv ...
         rmdir /s /q .venv
         "%BASE_PY%" -m venv .venv
         if errorlevel 1 (
@@ -70,7 +71,7 @@ if not exist ".venv\Scripts\python.exe" (
             exit /b 1
         )
     ) else (
-        echo [1/6] 检测到已有兼容虚拟环境 ^(.venv^)，跳过创建。
+        echo [1/6] 检测到已有兼容虚拟环境 .venv，跳过创建。
     )
 )
 
@@ -109,7 +110,7 @@ if errorlevel 1 (
 )
 
 echo.
-echo [5/6] 正在校验环境并预置离线 NLTK 分词数据（models\nltk_data\）...
+echo [5/6] 正在校验环境并预置离线 NLTK 分词数据...
 "%VENV_PY%" -c "import torch, whisperx; print('PyTorch:', torch.__version__, '| CUDA:', torch.cuda.is_available(), '| WhisperX: OK')"
 if errorlevel 1 (
     echo [错误] 环境校验失败，请检查上方日志。
@@ -130,3 +131,8 @@ echo ============================================================
 echo   安装成功！现在可以双击 start.bat 启动音文对齐工作台。
 echo ============================================================
 pause
+exit /b 0
+
+:check_py
+"%~1" -c "import sys; assert sys.version_info.major == 3 and 10 <= sys.version_info.minor <= 12" >nul 2>nul
+exit /b %errorlevel%
