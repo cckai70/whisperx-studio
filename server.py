@@ -40,6 +40,7 @@ from model_config import (
     inspect_align_models,
     inspect_model_dir,
 )
+from text_splitter import DEFAULT_MAX_CHARS, split_reference_sentences
 
 # Register common media MIME types explicitly for Windows
 mimetypes.add_type("audio/mpeg", ".mp3")
@@ -833,6 +834,10 @@ class AlignmentHandler(BaseHTTPRequestHandler):
             self.handle_align()
             return
 
+        if path == "/api/text/split":
+            self.handle_text_split()
+            return
+
         if path == "/api/cache/clear":
             self.handle_cache_clear()
             return
@@ -1108,6 +1113,34 @@ class AlignmentHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
 
+    def handle_text_split(self) -> None:
+        try:
+            body = self.read_json_body()
+        except Exception:
+            self.send_json({"error": "Invalid JSON"}, status=400)
+            return
+
+        text = str(body.get("text", ""))
+        try:
+            max_chars = int(body.get("max_chars", DEFAULT_MAX_CHARS))
+        except (TypeError, ValueError):
+            max_chars = DEFAULT_MAX_CHARS
+        max_chars = max(0, min(120, max_chars))
+        strip_trailing_punct = bool(body.get("strip_trailing_punct", False))
+
+        lines = split_reference_sentences(
+            text,
+            max_chars=max_chars,
+            strip_trailing_punct=strip_trailing_punct,
+        )
+        self.send_json({
+            "lines": lines,
+            "text": "\n".join(lines),
+            "count": len(lines),
+            "max_chars": max_chars,
+            "strip_trailing_punct": strip_trailing_punct,
+        })
+
     def handle_align(self) -> None:
         global ACTIVE_WORKER_JOB_ID
         try:
@@ -1122,6 +1155,12 @@ class AlignmentHandler(BaseHTTPRequestHandler):
         language = str(body.get("language", "auto")).strip() or "auto"
         device = str(body.get("device", "auto")).strip()
         mode = str(body.get("mode", "asr_align")).strip()
+        try:
+            max_chars = int(body.get("max_chars", DEFAULT_MAX_CHARS))
+        except (TypeError, ValueError):
+            max_chars = DEFAULT_MAX_CHARS
+        max_chars = max(0, min(120, max_chars))
+        strip_trailing_punct = bool(body.get("strip_trailing_punct", False))
         download_source = str(body.get("download_source", "modelscope")).strip() or "modelscope"
         hf_mirror = str(body.get("hf_mirror", "")).strip()
         proxy = str(body.get("proxy", "")).strip()
@@ -1186,9 +1225,13 @@ class AlignmentHandler(BaseHTTPRequestHandler):
             device,
             "--mode",
             mode,
+            "--max-chars",
+            str(max_chars),
             "--download-source",
             download_source,
         ]
+        if strip_trailing_punct:
+            cmd.append("--strip-trailing-punct")
         if text.strip():
             cmd.extend(["--text-file", str(text_file)])
         extra_env: dict[str, str] = {}
@@ -1214,6 +1257,8 @@ class AlignmentHandler(BaseHTTPRequestHandler):
                 "model": model_id,
                 "language": (result or {}).get("language", language) if isinstance(result, dict) else language,
                 "mode": mode,
+                "max_chars": max_chars,
+                "strip_trailing_punct": strip_trailing_punct,
                 "duration": (result or {}).get("duration", 0) if isinstance(result, dict) else 0,
                 "segment_count": len(segs),
                 "text_preview": text.strip()[:80],

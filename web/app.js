@@ -14,6 +14,7 @@ const state = {
   activeEventSource: null,
   installEventSource: null,
   editingSegId: null,
+  preSplitTextBackup: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -482,7 +483,7 @@ function clearMedia() {
 }
 
 /* ============================================================================
-   Text Input (Drag & Drop / Upload / Paste)
+   Text Input & Pre-Alignment Smart Segmentation
    ============================================================================ */
 function updateTextStats() {
   const val = $("referenceText").value;
@@ -491,11 +492,132 @@ function updateTextStats() {
   $("textStats").textContent = `${chars} 字 · ${lines} 行`;
 }
 
+function initSplitSettings() {
+  const savedPreset = localStorage.getItem("whisperx_split_preset");
+  const savedCustom = localStorage.getItem("whisperx_custom_max_chars");
+  const savedStrip = localStorage.getItem("whisperx_strip_punct");
+
+  if (savedCustom && Number.isFinite(Number(savedCustom))) {
+    $("customMaxCharsInput").value = String(Math.min(80, Math.max(6, Number(savedCustom))));
+  }
+  if (savedPreset && Array.from($("splitPresetSelect").options).some((o) => o.value === savedPreset)) {
+    $("splitPresetSelect").value = savedPreset;
+  }
+  if (savedStrip === "1") {
+    $("stripPunctToggle").checked = true;
+  }
+  syncSplitPresetUI();
+}
+
+function syncSplitPresetUI() {
+  const isCustom = $("splitPresetSelect").value === "custom";
+  $("customMaxCharsInput").classList.toggle("hidden", !isCustom);
+}
+
+function saveSplitSettings() {
+  localStorage.setItem("whisperx_split_preset", $("splitPresetSelect").value);
+  localStorage.setItem("whisperx_custom_max_chars", $("customMaxCharsInput").value);
+  localStorage.setItem("whisperx_strip_punct", $("stripPunctToggle").checked ? "1" : "0");
+}
+
+function getSplitOptions() {
+  const preset = $("splitPresetSelect").value;
+  let maxChars = 20;
+  if (preset === "custom") {
+    const parsed = parseInt($("customMaxCharsInput").value, 10);
+    maxChars = Number.isFinite(parsed) ? Math.min(80, Math.max(6, parsed)) : 20;
+  } else {
+    const parsed = parseInt(preset, 10);
+    maxChars = Number.isFinite(parsed) ? Math.max(0, parsed) : 20;
+  }
+  return {
+    max_chars: maxChars,
+    strip_trailing_punct: $("stripPunctToggle").checked,
+  };
+}
+
+function applySplitOptionsToUI(maxChars, stripTrailingPunct) {
+  if (typeof maxChars === "number" && Number.isFinite(maxChars)) {
+    const strVal = String(maxChars);
+    const presetSel = $("splitPresetSelect");
+    const hasPreset = Array.from(presetSel.options).some((o) => o.value === strVal && o.value !== "custom");
+    if (hasPreset) {
+      presetSel.value = strVal;
+    } else {
+      presetSel.value = "custom";
+      $("customMaxCharsInput").value = String(Math.min(80, Math.max(6, maxChars)));
+    }
+    syncSplitPresetUI();
+  }
+  if (typeof stripTrailingPunct === "boolean") {
+    $("stripPunctToggle").checked = stripTrailingPunct;
+  }
+  saveSplitSettings();
+}
+
+function resetSplitUndo() {
+  state.preSplitTextBackup = null;
+  $("undoSplitBtn").classList.add("hidden");
+}
+
+async function smartSplitReferenceText() {
+  const textarea = $("referenceText");
+  const rawText = textarea.value;
+  if (!rawText.trim()) {
+    toast("请先输入、粘贴或导入参考文本", "info");
+    return;
+  }
+
+  const { max_chars, strip_trailing_punct } = getSplitOptions();
+  if (max_chars === 0 && !strip_trailing_punct) {
+    toast("当前选择了「不自动断句（仅按换行）」，请先选择断句字数上限", "info");
+    return;
+  }
+
+  const btn = $("smartSplitBtn");
+  btn.disabled = true;
+  try {
+    const res = await fetch("/api/text/split", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        text: rawText,
+        max_chars,
+        strip_trailing_punct,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "智能断句失败");
+
+    if (state.preSplitTextBackup === null) {
+      state.preSplitTextBackup = rawText;
+    }
+    textarea.value = data.text || "";
+    updateTextStats();
+    $("undoSplitBtn").classList.remove("hidden");
+    const limitLabel = max_chars > 0 ? `单条 ≤ ${max_chars} 字` : "按换行清理";
+    toast(`智能断句完成：共切分为 ${data.count} 条字幕（${limitLabel}），可预览微调后开始对齐`, "success");
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function undoSmartSplit() {
+  if (state.preSplitTextBackup === null) return;
+  $("referenceText").value = state.preSplitTextBackup;
+  resetSplitUndo();
+  updateTextStats();
+  toast("已还原为智能断句前的文本", "info");
+}
+
 async function loadTextFile(file) {
   if (!file) return;
   try {
     const content = await file.text();
     $("referenceText").value = content;
+    resetSplitUndo();
     updateTextStats();
     toast(`已导入文本文件: ${file.name}`, "success");
   } catch (err) {
@@ -537,6 +659,7 @@ async function startAlignment() {
   }
 
   const downloadSource = $("downloadSourceSelect").value;
+  const splitOpts = getSplitOptions();
   setJobRunningUI(true, "正在启动 WhisperX 音文对齐任务...");
 
   try {
@@ -550,6 +673,8 @@ async function startAlignment() {
         language: $("languageSelect").value,
         device: $("deviceSelect").value,
         mode: $("modeSelect").value,
+        max_chars: splitOpts.max_chars,
+        strip_trailing_punct: splitOpts.strip_trailing_punct,
         download_source: downloadSource,
         hf_mirror: downloadSource === "hf_mirror" ? "https://hf-mirror.com" : "",
       }),
@@ -1067,6 +1192,7 @@ async function loadHistoryRecord(recordId) {
 
     // Restore reference text & model settings
     $("referenceText").value = data.reference_text || "";
+    resetSplitUndo();
     updateTextStats();
 
     if (rec.model && state.models.some((m) => m.id === rec.model)) {
@@ -1079,6 +1205,9 @@ async function loadHistoryRecord(recordId) {
       langSel.value = hasOpt ? rec.language : "auto";
     }
     if (rec.mode) $("modeSelect").value = rec.mode;
+    if (typeof rec.max_chars === "number" || typeof rec.strip_trailing_punct === "boolean") {
+      applySplitOptionsToUI(rec.max_chars, rec.strip_trailing_punct);
+    }
 
     // Restore subtitles
     state.segments = result.segments || [];
@@ -1177,6 +1306,7 @@ function setupDragAndDrop() {
       const txt = await navigator.clipboard.readText();
       if (txt) {
         $("referenceText").value = txt;
+        resetSplitUndo();
         updateTextStats();
         toast("已从剪贴板粘贴文本", "success");
       }
@@ -1188,10 +1318,20 @@ function setupDragAndDrop() {
 
   $("clearTextBtn").addEventListener("click", () => {
     $("referenceText").value = "";
+    resetSplitUndo();
     updateTextStats();
   });
 
   $("referenceText").addEventListener("input", updateTextStats);
+
+  $("splitPresetSelect").addEventListener("change", () => {
+    syncSplitPresetUI();
+    saveSplitSettings();
+  });
+  $("customMaxCharsInput").addEventListener("change", saveSplitSettings);
+  $("stripPunctToggle").addEventListener("change", saveSplitSettings);
+  $("smartSplitBtn").addEventListener("click", smartSplitReferenceText);
+  $("undoSplitBtn").addEventListener("click", undoSmartSplit);
 }
 
 function setupControls() {
@@ -1260,6 +1400,7 @@ function setupControls() {
 
 document.addEventListener("DOMContentLoaded", () => {
   initTheme();
+  initSplitSettings();
   setupDragAndDrop();
   setupControls();
   updateTextStats();

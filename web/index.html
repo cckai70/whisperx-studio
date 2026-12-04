@@ -129,9 +129,32 @@
             ></textarea>
             <div class="text-drop-overlay">释放以导入文本文件内容</div>
           </div>
+
+          <div class="split-toolbar">
+            <div class="split-toolbar-left">
+              <label class="split-inline-label" for="splitPresetSelect">预断句长度</label>
+              <select id="splitPresetSelect" class="select-input select-xs" title="按视觉字数断句：1 个中文约 1 字，2 个英文字符约 1 字">
+                <option value="20" selected>横屏推荐（20 字）</option>
+                <option value="13">竖屏紧凑（13 字）</option>
+                <option value="26">宽松单行（26 字）</option>
+                <option value="custom">自定义字数</option>
+                <option value="0">不自动断句（仅按换行）</option>
+              </select>
+              <input id="customMaxCharsInput" class="number-input-xs hidden" type="number" min="6" max="80" value="20" title="自定义每条字幕最大视觉字数（6–80）" aria-label="自定义每条字幕最大字数" />
+              <label class="mini-toggle split-punct-toggle" title="断句时自动去除每条字幕末尾的逗号、句号、分号（保留问号、感叹号与句中标点）">
+                <input id="stripPunctToggle" type="checkbox" />
+                <span>去行尾标点</span>
+              </label>
+            </div>
+            <div class="split-toolbar-actions">
+              <button id="undoSplitBtn" class="btn btn-ghost btn-xs hidden" type="button" title="还原为智能断句前的文本">撤销</button>
+              <button id="smartSplitBtn" class="btn btn-outline btn-xs" type="button" title="按当前字数上限立即对文本进行智能断句，方便预览和微调后再对齐">智能断句</button>
+            </div>
+          </div>
+
           <div class="text-footer">
             <span id="textStats">0 字 · 0 行</span>
-            <span class="muted">支持自动清洗 SRT / VTT / LRC 时间戳</span>
+            <span class="muted">对齐前自动按上限断句 · 自动清洗 SRT / VTT / LRC 时间戳</span>
           </div>
         </div>
 

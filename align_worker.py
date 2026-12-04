@@ -30,87 +30,20 @@ from model_config import (
     find_local_whisper_model_dir,
     get_model_dir,
 )
+from text_splitter import (
+    DEFAULT_MAX_CHARS,
+    clean_input_text,
+    join_fragments,
+    slice_aligned_chunk_to_sentences,
+    split_reference_sentences,
+    visual_length,
+)
 
 
 def emit(event: str, **payload: Any) -> None:
     """Emit a structured JSON progress event on stdout."""
     data = {"event": event, **payload}
     print(f"__PROGRESS__:{json.dumps(data, ensure_ascii=False)}", flush=True)
-
-
-def clean_input_text(raw_text: str) -> str:
-    """Strip SRT/VTT/LRC timestamps if the user dropped a subtitle file."""
-    text = raw_text.replace("\r\n", "\n").replace("\r", "\n").strip()
-    if not text:
-        return ""
-
-    # Remove WEBVTT header
-    text = re.sub(r"^WEBVTT[^\n]*\n+", "", text, flags=re.IGNORECASE)
-
-    # Only skip bare integer lines when SRT/VTT timestamp arrows actually exist,
-    # so standalone numbers (countdowns, years) in plain text are preserved.
-    has_srt_timestamps = bool(
-        re.search(r"\d{1,2}:\d{2}(?::\d{2})?[,.]\d{3}\s*-->\s*\d{1,2}:\d{2}(?::\d{2})?[,.]\d{3}", text)
-    )
-
-    lines = []
-    for line in text.split("\n"):
-        stripped = line.strip()
-        if not stripped:
-            continue
-        # Skip SRT sequence numbers only in subtitle files
-        if has_srt_timestamps and re.fullmatch(r"\d+", stripped):
-            continue
-        # Skip SRT/VTT timestamp lines
-        if re.search(r"\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[,.]\d{3}", stripped):
-            continue
-        if re.search(r"\d{1,2}:\d{2}[,.]\d{3}\s*-->\s*\d{1,2}:\d{2}[,.]\d{3}", stripped):
-            continue
-        # Strip LRC prefix timestamps like [00:12.34]
-        stripped = re.sub(r"^(\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?\])+\s*", "", stripped)
-        # Skip LRC metadata tags like [ti:...]
-        if re.fullmatch(r"\[[a-zA-Z]+:[^\]]*\]", stripped):
-            continue
-        if stripped:
-            lines.append(stripped)
-    return "\n".join(lines)
-
-
-def split_reference_sentences(text: str, max_chars: int = 80) -> list[str]:
-    """Split reference text into natural subtitle segments."""
-    cleaned = clean_input_text(text)
-    if not cleaned:
-        return []
-
-    raw_lines = [ln.strip() for ln in cleaned.split("\n") if ln.strip()]
-    segments: list[str] = []
-
-    for line in raw_lines:
-        # Split on strong sentence-ending punctuation while keeping the punctuation
-        parts = re.split(r"(?<=[。！？!?；;])\s*|(?<=[.])\s+(?=[A-Z0-9\u4e00-\u9fff])", line)
-        for part in parts:
-            part = part.strip()
-            if not part:
-                continue
-            if len(part) <= max_chars:
-                segments.append(part)
-            else:
-                # Further split very long sentences on commas/clauses
-                sub_parts = re.split(r"(?<=[，,、：:])\s*", part)
-                buf = ""
-                for sp in sub_parts:
-                    if not sp:
-                        continue
-                    if len(buf) + len(sp) <= max_chars:
-                        buf = f"{buf} {sp}".strip() if (buf and buf[-1].isascii() and sp[0].isascii()) else f"{buf}{sp}"
-                    else:
-                        if buf:
-                            segments.append(buf)
-                        buf = sp
-                if buf:
-                    segments.append(buf)
-
-    return [s for s in segments if s.strip()]
 
 
 def normalize_for_match(text: str) -> str:
@@ -233,6 +166,8 @@ def map_user_sentences_to_asr(
         # Use u_end - 1 (last char of current sentence) instead of exclusive u_end
         # so long silences/interludes before the next sentence don't stretch this segment.
         t_end = interp_time(max(u_end - 1, u_start))
+        if t_end < t_start:
+            t_end = t_start
         # Pad slightly so wav2vec2 aligner captures boundary phonemes cleanly
         pad_start = max(0.0, t_start - 0.35)
         pad_end = min(audio_duration, max(t_end + 0.35, pad_start + 0.5))
@@ -240,6 +175,8 @@ def map_user_sentences_to_asr(
             "text": sent,
             "start": round(pad_start, 3),
             "end": round(pad_end, 3),
+            "raw_start": round(t_start, 3),
+            "raw_end": round(max(t_end, t_start + 0.15), 3),
         })
 
     return mapped
@@ -253,15 +190,80 @@ def proportional_segments(user_sentences: list[str], audio_duration: float) -> l
     result = []
     for sent, w in zip(user_sentences, weights):
         dur = audio_duration * (w / total_w)
-        start = max(0.0, cursor - 0.25)
-        end = min(audio_duration, cursor + dur + 0.25)
+        raw_start = cursor
+        raw_end = min(audio_duration, cursor + dur)
+        start = max(0.0, raw_start - 0.25)
+        end = min(audio_duration, raw_end + 0.25)
         result.append({
             "text": sent,
             "start": round(start, 3),
             "end": round(max(end, start + 0.4), 3),
+            "raw_start": round(raw_start, 3),
+            "raw_end": round(max(raw_end, raw_start + 0.15), 3),
         })
         cursor += dur
     return result
+
+
+def build_alignment_chunks(
+    mapped_sentences: list[dict[str, Any]],
+    audio_duration: float,
+    max_chunk_visual: float = 68.0,
+    max_gap: float = 1.8,
+    max_chunk_dur: float = 18.0,
+) -> tuple[list[dict[str, Any]], list[list[dict[str, Any]]]]:
+    """Group contiguous short pre-segmented sentences into continuous alignment chunks.
+
+    Running wav2vec2 CTC alignment over ~10-18s continuous speech windows prevents
+    boundary phoneme clipping on short subtitle lines, then slices back cleanly
+    to the exact pre-segmented user lines using word-level timestamps.
+    """
+    if not mapped_sentences:
+        return [], []
+
+    groups: list[list[dict[str, Any]]] = []
+    cur_group: list[dict[str, Any]] = []
+    cur_text = ""
+
+    for item in mapped_sentences:
+        if not cur_group:
+            cur_group = [item]
+            cur_text = item["text"]
+            continue
+
+        prev = cur_group[-1]
+        first = cur_group[0]
+        gap = float(item.get("raw_start", item["start"])) - float(prev.get("raw_end", prev["end"]))
+        combined_dur = float(item.get("raw_end", item["end"])) - float(first.get("raw_start", first["start"]))
+        candidate_text = join_fragments(cur_text, item["text"])
+
+        if gap <= max_gap and combined_dur <= max_chunk_dur and visual_length(candidate_text) <= max_chunk_visual:
+            cur_group.append(item)
+            cur_text = candidate_text
+        else:
+            groups.append(cur_group)
+            cur_group = [item]
+            cur_text = item["text"]
+
+    if cur_group:
+        groups.append(cur_group)
+
+    chunk_segments: list[dict[str, Any]] = []
+    for grp in groups:
+        merged_text = ""
+        for item in grp:
+            merged_text = join_fragments(merged_text, item["text"])
+        raw_s = float(grp[0].get("raw_start", grp[0]["start"]))
+        raw_e = float(grp[-1].get("raw_end", grp[-1]["end"]))
+        pad_s = max(0.0, raw_s - 0.5)
+        pad_e = min(audio_duration, max(raw_e + 0.5, pad_s + 0.5))
+        chunk_segments.append({
+            "text": merged_text,
+            "start": round(pad_s, 3),
+            "end": round(pad_e, 3),
+        })
+
+    return chunk_segments, groups
 
 
 def resolve_device_and_compute(requested_device: str, requested_compute: str) -> tuple[str, str]:
@@ -287,9 +289,9 @@ def resolve_device_and_compute(requested_device: str, requested_compute: str) ->
 
 def normalize_output_segments(aligned_result: dict[str, Any]) -> list[dict[str, Any]]:
     """Clean and standardize WhisperX aligned segments and word timestamps."""
-    segments = []
+    segments: list[dict[str, Any]] = []
     raw_segments = aligned_result.get("segments", [])
-    for idx, seg in enumerate(raw_segments):
+    for seg in raw_segments:
         text = str(seg.get("text", "")).strip()
         if not text:
             continue
@@ -322,14 +324,62 @@ def normalize_output_segments(aligned_result: dict[str, Any]) -> list[dict[str, 
                     w_entry.setdefault("start", round(start + (end - start) * frac0, 3))
                     w_entry.setdefault("end", round(start + (end - start) * frac1, 3))
 
+        # Prevent consecutive subtitle timestamps from overlapping
+        if segments:
+            prev = segments[-1]
+            if prev["end"] > start:
+                if start >= prev["start"] + 0.08:
+                    prev["end"] = start
+                else:
+                    prev["end"] = round(prev["start"] + 0.08, 3)
+                    start = prev["end"]
+                    if end < start + 0.08:
+                        end = round(start + 0.08, 3)
+                for pw in prev["words"]:
+                    if pw.get("end", 0.0) > prev["end"]:
+                        pw["end"] = prev["end"]
+                    if pw.get("start", 0.0) > prev["end"]:
+                        pw["start"] = prev["end"]
+
         segments.append({
-            "id": idx + 1,
+            "id": len(segments) + 1,
             "start": start,
             "end": end,
             "text": text,
             "words": words_out,
         })
     return segments
+
+
+def resplit_asr_segments(
+    segments: list[dict[str, Any]],
+    max_chars: int,
+    strip_trailing_punct: bool = False,
+) -> list[dict[str, Any]]:
+    """Split overly long pure-ASR aligned segments using their word timestamps."""
+    if max_chars <= 0:
+        return segments
+    out: list[dict[str, Any]] = []
+    for seg in segments:
+        text = str(seg.get("text", "")).strip()
+        if not text:
+            continue
+        if visual_length(text) <= max_chars and not strip_trailing_punct:
+            out.append(seg)
+            continue
+        sub_sents = split_reference_sentences(
+            text,
+            max_chars=max_chars,
+            strip_trailing_punct=strip_trailing_punct,
+        )
+        if len(sub_sents) <= 1:
+            if sub_sents:
+                out.append({**seg, "text": sub_sents[0]})
+            else:
+                out.append(seg)
+        else:
+            out.extend(slice_aligned_chunk_to_sentences(seg, sub_sents))
+    return out
 
 
 def download_from_modelscope(
@@ -729,12 +779,25 @@ def run_alignment(args: argparse.Namespace) -> None:
         message=f"初始化环境: device={device}, compute_type={compute_type}, model={args.model}, source={args.download_source}",
     )
 
-    # Read reference text if provided
+    # Read reference text if provided and pre-segment into readable subtitle lines
     ref_text = ""
     if args.text_file and Path(args.text_file).exists():
         ref_text = Path(args.text_file).read_text(encoding="utf-8", errors="replace").strip()
 
-    user_sentences = split_reference_sentences(ref_text) if ref_text else []
+    max_chars = max(0, int(getattr(args, "max_chars", DEFAULT_MAX_CHARS)))
+    strip_trailing_punct = bool(getattr(args, "strip_trailing_punct", False))
+    user_sentences = (
+        split_reference_sentences(
+            ref_text,
+            max_chars=max_chars,
+            strip_trailing_punct=strip_trailing_punct,
+        )
+        if ref_text
+        else []
+    )
+    if user_sentences:
+        limit_desc = f"单条上限 {max_chars} 字" if max_chars > 0 else "按原始换行"
+        emit("log", message=f"预断句完成：共切分为 {len(user_sentences)} 条字幕（{limit_desc}）。")
 
     emit("progress", percent=10, stage="audio", message=f"正在加载音视频文件: {Path(args.audio).name}")
     audio = whisperx.load_audio(args.audio)
@@ -743,10 +806,13 @@ def run_alignment(args: argparse.Namespace) -> None:
     emit("log", message=f"音频加载完成，总时长 {audio_duration:.2f} 秒。")
 
     language = None if args.language == "auto" else args.language
+    chunk_groups: list[list[dict[str, Any]]] | None = None
+    mapped_user_segments: list[dict[str, Any]] = []
 
     if args.mode == "direct" and user_sentences:
         emit("progress", percent=35, stage="mapping", message="使用直接强制对齐模式，按文本比例划分时间窗口...")
-        segments_to_align = proportional_segments(user_sentences, audio_duration)
+        mapped_user_segments = proportional_segments(user_sentences, audio_duration)
+        segments_to_align, chunk_groups = build_alignment_chunks(mapped_user_segments, audio_duration)
         detected_lang = language or detect_language_from_text(ref_text)
     else:
         arch, dl_root, local_only = ensure_whisper_model_ready(
@@ -804,9 +870,14 @@ def run_alignment(args: argparse.Namespace) -> None:
                 "progress",
                 percent=65,
                 stage="mapping",
-                message=f"正在将用户提供的 {len(user_sentences)} 句参考文本映射至语音时间轴...",
+                message=f"正在将预断句后的 {len(user_sentences)} 条文本映射至语音时间轴...",
             )
-            segments_to_align = map_user_sentences_to_asr(user_sentences, asr_segments, audio_duration)
+            mapped_user_segments = map_user_sentences_to_asr(user_sentences, asr_segments, audio_duration)
+            segments_to_align, chunk_groups = build_alignment_chunks(mapped_user_segments, audio_duration)
+            emit(
+                "log",
+                message=f"已将 {len(user_sentences)} 条短句聚合为 {len(segments_to_align)} 个连续音素对齐窗口，避免断句边界截断。",
+            )
         else:
             segments_to_align = asr_segments
 
@@ -845,9 +916,39 @@ def run_alignment(args: argparse.Namespace) -> None:
             "log",
             message=f"警告：音素级对齐模型执行异常 ({align_err})，已回退至句级时间锚点结果。",
         )
-        aligned = {"segments": segments_to_align}
+        aligned = {"segments": mapped_user_segments if mapped_user_segments else segments_to_align}
+        chunk_groups = None
+
+    # Slice continuous aligned chunks back into exact pre-segmented user sentences
+    if chunk_groups is not None:
+        raw_aligned_chunks = aligned.get("segments", [])
+        if len(raw_aligned_chunks) == len(chunk_groups):
+            sliced_segments: list[dict[str, Any]] = []
+            for aligned_chunk, orig_group in zip(raw_aligned_chunks, chunk_groups):
+                targets = [g["text"] for g in orig_group]
+                fallbacks = [(float(g.get("raw_start", g["start"])), float(g.get("raw_end", g["end"]))) for g in orig_group]
+                sliced_segments.extend(slice_aligned_chunk_to_sentences(aligned_chunk, targets, fallbacks))
+            aligned = {"segments": sliced_segments}
+        else:
+            # Defensive fallback if whisperx altered segment count
+            all_words = []
+            for seg in raw_aligned_chunks:
+                all_words.extend(seg.get("words") or [])
+            merged_chunk = {
+                "start": float(raw_aligned_chunks[0].get("start", 0.0)) if raw_aligned_chunks else 0.0,
+                "end": float(raw_aligned_chunks[-1].get("end", audio_duration)) if raw_aligned_chunks else audio_duration,
+                "words": all_words,
+            }
+            fallbacks = [(float(g.get("raw_start", g["start"])), float(g.get("raw_end", g["end"]))) for g in mapped_user_segments]
+            aligned = {"segments": slice_aligned_chunk_to_sentences(merged_chunk, user_sentences, fallbacks)}
 
     final_segments = normalize_output_segments(aligned)
+
+    # For pure ASR mode (no reference text), also split overly long aligned segments cleanly
+    if not user_sentences and (max_chars > 0 or strip_trailing_punct):
+        final_segments = normalize_output_segments(
+            {"segments": resplit_asr_segments(final_segments, max_chars=max_chars, strip_trailing_punct=strip_trailing_punct)}
+        )
 
     output_payload = {
         "language": detected_lang,
@@ -855,6 +956,7 @@ def run_alignment(args: argparse.Namespace) -> None:
         "model": args.model,
         "device": device,
         "has_reference_text": bool(user_sentences),
+        "max_chars": max_chars,
         "segments": final_segments,
     }
 
@@ -879,6 +981,17 @@ def main() -> None:
     parser.add_argument("--compute-type", type=str, default="auto", help="auto, int8, float16, float32")
     parser.add_argument("--batch-size", type=int, default=8, help="Batch size for transcription")
     parser.add_argument("--mode", type=str, default="asr_align", choices=["asr_align", "direct"])
+    parser.add_argument(
+        "--max-chars",
+        type=int,
+        default=DEFAULT_MAX_CHARS,
+        help="Max visual chars per subtitle line before alignment (0 = keep original line breaks only)",
+    )
+    parser.add_argument(
+        "--strip-trailing-punct",
+        action="store_true",
+        help="Strip trailing weak punctuation (commas/periods/semicolons) from each segmented subtitle",
+    )
     parser.add_argument(
         "--download-source",
         type=str,
